@@ -6,8 +6,10 @@ import { eq } from 'drizzle-orm'
 import { fetchChangedFiles, fetchRepoFiles } from '@services/github/github.fetcher'
 import { parseFile } from '@services/parser/parser.service'
 import { buildChunks } from '@services/chunker/chunker.service'
-import { embedTexts } from '@services/embedder/embedder.service'
-import { upsertChunks, deleteCollection } from '@services/vectorstore/chroma.client'
+import { deleteCollection, deleteVectors } from '@services/vectorstore/chroma.client'
+import {
+  needsVectorRebuild, rebuildVectorsFromPostgres, markVectorsStale,
+} from '@services/vectorstore/chroma.rehydrate'
 import { IngestionJobData } from '@queues/ingestion.queue'
 import { logger } from '@utils/logger'
 import { RawFile } from '@services/github/github.filter'
@@ -34,23 +36,19 @@ async function processIngestion(data: IngestionJobData) {
   await updateJobProgress(jobId, 5, 'processing')
   await updateRepoStatus(repoId, 'processing')
 
+  // Vector building reports progress in 60–95%
+  const vectorProgress = (done: number, total: number) =>
+    updateJobProgress(jobId, 60 + Math.floor((35 * done) / Math.max(total, 1)), 'processing')
+
   let filesToProcess: RawFile[]
   let deletedPaths:   string[] = []
 
   if (incremental) {
-    // If Chroma was wiped (Docker restart) but Postgres still has chunks, rebuild vectors
-    const { needsVectorRebuild, rebuildVectorsFromPostgres } = await import(
-      '@services/vectorstore/chroma.rehydrate'
-    )
+    // Finish vectors an earlier run left missing (quota hit, Chroma wiped,
+    // embedding model changed) before looking for new changes.
     if (await needsVectorRebuild(repoId)) {
-      logger.info({ repoId }, 'Chroma empty — rebuilding vectors from Postgres')
-      await rebuildVectorsFromPostgres(repoId)
-      await pool.query(
-        `UPDATE ingestion_jobs SET status='completed', progress=100, completed_at=NOW() WHERE id=$1::uuid`,
-        [jobId]
-      )
-      await updateRepoStatus(repoId, 'ready')
-      return
+      logger.info({ repoId }, 'Resuming missing vectors from Postgres')
+      await rebuildVectorsFromPostgres(repoId, vectorProgress)
     }
 
     // ── INCREMENTAL: only changed files ──────────────────────────
@@ -79,30 +77,31 @@ async function processIngestion(data: IngestionJobData) {
     filesToProcess = await fetchRepoFiles(repoUrl, branch)
   }
 
-  await updateJobProgress(jobId, 20, 'processing')
-
-  // ── Delete stale chunks (modified + deleted files) ────────────
-  const staleFiles = [
-    ...deletedPaths,
-    ...filesToProcess.map(f => f.path),   // will be replaced
-  ]
-  if (staleFiles.length > 0) {
-    await pool.query(
-      `DELETE FROM chunks WHERE repo_id = $1::uuid AND file_path = ANY($2)`,
-      [repoId, staleFiles]
-    )
-    // Delete from Chroma by metadata filter
-    const collName = `repo-${repoId.replace(/_/g, '-')}`
-    try {
-      const { getChromaClient } = await import('@config/chroma')
-      // Note: Chroma v2 delete by metadata
-      logger.debug({ staleFiles: staleFiles.length }, 'Stale vectors cleared')
-    } catch {
-      // If delete fails, full re-index will overwrite via upsert
-    }
+  if (filesToProcess.length === 0 && !incremental) {
+    throw new Error('No files fetched from repository — check GitHub token and repo URL')
   }
 
-  if (filesToProcess.length === 0 && incremental) {
+  await updateJobProgress(jobId, 20, 'processing')
+
+  // ── Remove old chunks + their vectors ─────────────────────────
+  if (!incremental) {
+    // Full index starts clean (also drops files that no longer exist)
+    await pool.query(`DELETE FROM chunks WHERE repo_id = $1::uuid`, [repoId])
+    await deleteCollection(repoId)
+  } else {
+    const staleFiles = [...deletedPaths, ...filesToProcess.map(f => f.path)]
+    if (staleFiles.length > 0) {
+      const { rows } = await pool.query(
+        `DELETE FROM chunks WHERE repo_id = $1::uuid AND file_path = ANY($2) RETURNING id`,
+        [repoId, staleFiles]
+      )
+      await deleteVectors(repoId, rows.map((r: any) => r.id))
+      logger.info({ files: staleFiles.length, chunks: rows.length }, 'Stale chunks + vectors removed')
+    }
+  }
+  markVectorsStale(repoId)
+
+  if (filesToProcess.length === 0) {
     // Incremental run with only deletions — nothing left to process
     await pool.query(
       `UPDATE ingestion_jobs SET status='completed', progress=100, completed_at=NOW() WHERE id=$1::uuid`,
@@ -110,10 +109,6 @@ async function processIngestion(data: IngestionJobData) {
     )
     await updateRepoStatus(repoId, 'ready')
     return
-  }
-
-  if (filesToProcess.length === 0) {
-    throw new Error('No files fetched from repository — check GitHub token and repo URL')
   }
 
   await updateJobProgress(jobId, 35, 'processing')
@@ -132,20 +127,10 @@ async function processIngestion(data: IngestionJobData) {
   })
 
   logger.info({ count: chunksWithSha.length }, 'Chunks built')
-  await updateJobProgress(jobId, 60, 'processing')
+  await updateJobProgress(jobId, 55, 'processing')
 
-  // ── Embed ─────────────────────────────────────────────────────
-  logger.info('Embedding chunks...')
-  const vectors = await embedTexts(chunksWithSha.map(c => c.text))
-  await updateJobProgress(jobId, 80, 'processing')
-
-  // ── Write to Chroma ───────────────────────────────────────────
-  // For incremental: don't delete collection, just upsert new vectors
-  if (!incremental) await deleteCollection(repoId)
-  await upsertChunks(repoId, chunksWithSha, vectors)
-  await updateJobProgress(jobId, 88, 'processing')
-  logger.info({ count: chunksWithSha.length }, 'Vectors written to Chroma')
-
+  // Postgres first: it's the source of truth, so if embedding stops partway
+  // (e.g. daily quota) a later run resumes from here instead of starting over.
   // ── Write to Postgres ─────────────────────────────────────────
   const BATCH = 200
   for (let i = 0; i < chunksWithSha.length; i += BATCH) {
@@ -186,6 +171,12 @@ async function processIngestion(data: IngestionJobData) {
       total: Math.ceil(chunksWithSha.length / BATCH),
     }, 'Chunks saved to Postgres')
   }
+
+  await updateJobProgress(jobId, 60, 'processing')
+
+  // ── Embed + save vectors (resumable, in slices) ───────────────
+  logger.info('Embedding chunks...')
+  await rebuildVectorsFromPostgres(repoId, vectorProgress)
 
   await pool.query(
     `UPDATE ingestion_jobs SET status='completed', progress=100, completed_at=NOW() WHERE id=$1::uuid`,

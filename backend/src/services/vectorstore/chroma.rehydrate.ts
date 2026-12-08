@@ -1,49 +1,95 @@
 import { pool } from '@config/database'
-import { embedTexts } from '@services/embedder/embedder.service'
-import { upsertChunks, collectionExists, collectionModelMismatch, deleteCollection } from '@services/vectorstore/chroma.client'
-import { embedModelId } from '@services/embedder/embedder.service'
+import { embedTexts, embedModelId } from '@services/embedder/embedder.service'
+import {
+  upsertChunks, collectionModelMismatch, deleteCollection, listVectorIds,
+} from '@services/vectorstore/chroma.client'
 import { Chunk } from '@services/chunker/chunker.service'
 import { logger } from '@utils/logger'
 
-const inFlight = new Map<string, Promise<number>>()
-
 /**
- * True if Postgres has chunks but Chroma has no usable collection: missing
- * (common after Docker restart) or built with a different embedding model
- * (e.g. after switching EMBED_PROVIDER). A mismatched collection is deleted.
+ * Postgres `chunks` is the source of truth; Chroma holds their vectors.
+ * Vectors are embedded in slices and saved after each one, so a run that stops
+ * (rate limit, daily quota, restart) loses at most one slice — the next run
+ * embeds only the chunks that still have no vector.
  */
-export async function needsVectorRebuild(repoId: string): Promise<boolean> {
+
+const SLICE = 100   // chunks embedded + saved per step (~1 min on Gemini free tier)
+
+const inFlight = new Map<string, Promise<number>>()
+// Repos verified to have a vector for every chunk (in-memory; reset on restart)
+const complete = new Set<string>()
+
+export function isRebuilding(repoId: string): boolean {
+  return inFlight.has(repoId)
+}
+
+/** Call after changing a repo's chunks so the next check looks again. */
+export function markVectorsStale(repoId: string): void {
+  complete.delete(repoId)
+}
+
+async function chunkIdsInPostgres(repoId: string): Promise<string[]> {
   const { rows } = await pool.query(
-    `SELECT COUNT(*)::int AS n FROM chunks WHERE repo_id = $1::uuid`,
+    `SELECT id FROM chunks WHERE repo_id = $1::uuid`,
     [repoId]
   )
-  if ((rows[0]?.n || 0) === 0) return false
+  return rows.map((r: any) => r.id)
+}
+
+/** Chunk ids that have no vector yet. Deletes a collection built with another model. */
+async function missingChunkIds(repoId: string): Promise<string[]> {
+  const pgIds = await chunkIdsInPostgres(repoId)
+  if (pgIds.length === 0) return []
 
   if (await collectionModelMismatch(repoId)) {
     logger.info({ repoId, embedModel: embedModelId() }, 'Embedding model changed — rebuilding vectors')
     await deleteCollection(repoId)
-    return true
   }
-  return !(await collectionExists(repoId))
+
+  const have = await listVectorIds(repoId)
+  return pgIds.filter(id => !have.has(id))
 }
 
 /**
- * Rebuild Chroma vectors from Postgres chunks (no GitHub re-fetch).
- * Concurrent callers wait on the same in-flight rebuild.
+ * True if some chunks in Postgres have no vector in Chroma: collection wiped
+ * (Docker restart / ephemeral disk), built with a different embedding model,
+ * or an earlier run stopped partway.
  */
-export async function rebuildVectorsFromPostgres(repoId: string): Promise<number> {
+export async function needsVectorRebuild(repoId: string): Promise<boolean> {
+  if (complete.has(repoId)) return false
+  const missing = await missingChunkIds(repoId)
+  if (missing.length === 0) {
+    complete.add(repoId)
+    return false
+  }
+  return true
+}
+
+/**
+ * Embed every chunk that has no vector yet (no GitHub re-fetch), saving after
+ * each slice. Concurrent callers share one run. Returns chunks embedded.
+ */
+export async function rebuildVectorsFromPostgres(
+  repoId:      string,
+  onProgress?: (done: number, total: number) => Promise<void> | void
+): Promise<number> {
   const existing = inFlight.get(repoId)
   if (existing) return existing
 
   const promise = (async () => {
+    const missing = await missingChunkIds(repoId)
+    if (missing.length === 0) {
+      complete.add(repoId)
+      return 0
+    }
+
     const { rows } = await pool.query(
       `SELECT id, repo_id, text, file_path, start_line, end_line,
               symbol_name, symbol_type, language
-       FROM chunks WHERE repo_id = $1::uuid ORDER BY file_path, start_line`,
-      [repoId]
+       FROM chunks WHERE repo_id = $1::uuid AND id = ANY($2)
+       ORDER BY file_path, start_line`,
+      [repoId, missing]
     )
-
-    if (rows.length === 0) return 0
 
     const chunks: Chunk[] = rows.map((r: any) => ({
       id:          r.id,
@@ -58,11 +104,30 @@ export async function rebuildVectorsFromPostgres(repoId: string): Promise<number
       contentHash: r.id,
     }))
 
-    logger.info({ repoId, count: chunks.length }, 'Rebuilding Chroma vectors from Postgres')
-    const vectors = await embedTexts(chunks.map(c => c.text))
-    await upsertChunks(repoId, chunks, vectors)
-    logger.info({ repoId, count: chunks.length }, 'Chroma rebuild complete')
-    return chunks.length
+    const total = chunks.length
+    logger.info({ repoId, missing: total }, 'Embedding chunks that have no vector yet')
+
+    let done = 0
+    for (let i = 0; i < total; i += SLICE) {
+      const slice = chunks.slice(i, i + SLICE)
+      try {
+        const vectors = await embedTexts(slice.map(c => c.text))
+        await upsertChunks(repoId, slice, vectors)
+      } catch (err: any) {
+        logger.warn({ repoId, done, total }, 'Vector build stopped — progress saved')
+        throw new Error(
+          `${err.message} (${done}/${total} chunks embedded and saved; ` +
+          're-index or ask a question later to resume)'
+        )
+      }
+      done += slice.length
+      logger.info({ repoId, done, total }, 'Vectors saved')
+      await onProgress?.(done, total)
+    }
+
+    complete.add(repoId)
+    logger.info({ repoId, count: total }, 'Vector build complete')
+    return total
   })().finally(() => {
     inFlight.delete(repoId)
   })
