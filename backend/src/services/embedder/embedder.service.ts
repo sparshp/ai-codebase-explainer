@@ -142,18 +142,157 @@ async function embedWithHuggingFace(texts: string[]): Promise<number[][]> {
   return vectors
 }
 
-export async function embedTexts(texts: string[]): Promise<number[][]> {
+// ── Google Gemini ─────────────────────────────────────────────────
+
+/** 'document' = code chunks being indexed; 'query' = user questions. */
+export type EmbedTask = 'document' | 'query'
+
+// Gemini embedding input limit is ~2048 tokens; code averages ~3–4 chars/token.
+const GEMINI_MAX_CHARS = 6000
+const GEMINI_MAX_ATTEMPTS = 6
+
+function geminiErrorDetail(err: any): string {
+  const e = err?.response?.data?.error
+  return e?.message || formatHfError(err)
+}
+
+/** Seconds Google asks us to wait (RetryInfo.retryDelay, e.g. "37s"), if given. */
+function geminiRetryDelaySeconds(err: any): number | null {
+  const details: any[] = err?.response?.data?.error?.details || []
+  for (const d of details) {
+    const m = typeof d?.retryDelay === 'string' && d.retryDelay.match(/^([\d.]+)s$/)
+    if (m) return parseFloat(m[1])
+  }
+  return null
+}
+
+function isDailyQuota(err: any): boolean {
+  const details: any[] = err?.response?.data?.error?.details || []
+  const text = JSON.stringify(details) + geminiErrorDetail(err)
+  return /per\s*day|PerDay/i.test(text)
+}
+
+async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number[][]> {
+  if (!config.geminiApiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is required when EMBED_PROVIDER=gemini. ' +
+      'Create a free key at https://aistudio.google.com/apikey'
+    )
+  }
+
+  const model = config.geminiEmbedModel
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:batchEmbedContents`
+  // Documents vs natural-language questions about code
+  const taskType = task === 'query' ? 'CODE_RETRIEVAL_QUERY' : 'RETRIEVAL_DOCUMENT'
+  const BATCH = config.geminiEmbedBatch
+
+  const vectors: number[][] = []
+
+  for (let i = 0; i < texts.length; i += BATCH) {
+    const batch = texts.slice(i, i + BATCH).map(t => t.slice(0, GEMINI_MAX_CHARS))
+    let attempts = 0
+
+    while (true) {
+      try {
+        const res = await axios.post(
+          url,
+          {
+            requests: batch.map(text => ({
+              model:                `models/${model}`,
+              content:              { parts: [{ text }] },
+              taskType,
+              outputDimensionality: config.embedDim,
+            })),
+          },
+          {
+            headers: {
+              'x-goog-api-key': config.geminiApiKey,
+              'Content-Type':   'application/json',
+            },
+            timeout: 120000,
+          }
+        )
+
+        const embeddings: Array<{ values: number[] }> = res.data?.embeddings || []
+        if (embeddings.length !== batch.length) {
+          throw new Error(`Gemini returned ${embeddings.length} embeddings for ${batch.length} inputs`)
+        }
+        // Reduced dimensions (< 3072) are not normalized by Google — normalize for cosine
+        for (const e of embeddings) vectors.push(l2Normalize(e.values))
+        break
+      } catch (err: any) {
+        attempts++
+        const status = err?.response?.status
+        const detail = geminiErrorDetail(err)
+
+        if (status === 400) {
+          throw new Error(
+            `Gemini bad request (400) for model "${model}": ${detail}. ` +
+            'Check GEMINI_EMBED_MODEL and EMBED_DIM (768 recommended).'
+          )
+        }
+        if (status === 401 || status === 403) {
+          throw new Error(
+            `Gemini rejected the API key (${status}): ${detail}. ` +
+            'Create a key at https://aistudio.google.com/apikey and set GEMINI_API_KEY.'
+          )
+        }
+        if (status === 404) {
+          throw new Error(`Gemini model "${model}" not found (404): ${detail}. Set GEMINI_EMBED_MODEL.`)
+        }
+        if (status === 429 && isDailyQuota(err)) {
+          throw new Error(
+            `Gemini daily embedding quota exhausted: ${detail}. ` +
+            'It resets daily; wait or enable billing on the Google AI Studio project.'
+          )
+        }
+        if (attempts >= GEMINI_MAX_ATTEMPTS) {
+          throw new Error(`Gemini embed failed (${status ?? 'network'}): ${detail}`)
+        }
+
+        // 429 (per-minute limit): wait as long as Google asks, capped at 65s
+        const waitMs = status === 429
+          ? Math.min((geminiRetryDelaySeconds(err) ?? 15 * attempts) + 1, 65) * 1000
+          : 2000 * attempts
+        logger.warn(
+          { attempt: attempts, status, error: detail, waitMs, done: i, total: texts.length },
+          'Gemini embed retry'
+        )
+        await sleep(waitMs)
+      }
+    }
+  }
+
+  return vectors
+}
+
+/**
+ * Identifies the embedding space. Stored on each Chroma collection so vectors
+ * made by a different provider/model/dimension are detected and rebuilt.
+ */
+export function embedModelId(): string {
+  switch (config.embedProvider) {
+    case 'gemini':      return `gemini:${config.geminiEmbedModel}:${config.embedDim}`
+    case 'huggingface': return `huggingface:${config.hfEmbedModel}`
+    default:            return `ollama:${config.ollamaEmbedModel}`
+  }
+}
+
+export async function embedTexts(texts: string[], task: EmbedTask = 'document'): Promise<number[][]> {
   if (texts.length === 0) return []
 
   const safe = texts.map(t => (t?.trim() ? t.trim() : '(empty)'))
 
+  if (config.embedProvider === 'gemini') {
+    return embedWithGemini(safe, task)
+  }
   if (config.embedProvider === 'huggingface') {
     return embedWithHuggingFace(safe)
   }
   return embedWithOllama(safe)
 }
 
-export async function embedSingle(text: string): Promise<number[]> {
-  const [vec] = await embedTexts([text])
+export async function embedSingle(text: string, task: EmbedTask = 'query'): Promise<number[]> {
+  const [vec] = await embedTexts([text], task)
   return vec
 }

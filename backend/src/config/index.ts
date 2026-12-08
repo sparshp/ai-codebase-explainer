@@ -52,14 +52,18 @@ export const config = {
   chromaUrl:         normalizeChromaUrl(process.env.CHROMA_URL || 'http://localhost:8000'),
   frontendUrl:       process.env.FRONTEND_URL || 'http://localhost:5173',
 
-  // Embeddings — ollama (local) or huggingface (cloud)
-  embedProvider:     process.env.EMBED_PROVIDER || (isProd ? 'huggingface' : 'ollama'),
+  // Embeddings — ollama (local), gemini (cloud, free tier) or huggingface (cloud, paid credits)
+  embedProvider:     process.env.EMBED_PROVIDER || (isProd ? 'gemini' : 'ollama'),
   ollamaUrl:         process.env.OLLAMA_URL || 'http://localhost:11434',
   ollamaEmbedModel:  process.env.OLLAMA_EMBED_MODEL || 'nomic-embed-text',
   hfApiKey:          process.env.HF_API_KEY || '',
   // Nomic often returns 400 on HF serverless — use a widely supported 768-d model
   hfEmbedModel:      process.env.HF_EMBED_MODEL || 'sentence-transformers/all-mpnet-base-v2',
   embedDim:          parseInt(process.env.EMBED_DIM || '768'),
+  geminiApiKey:      process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '',
+  geminiEmbedModel:  process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001',
+  // Texts per batchEmbedContents call. Small batches stay under the free-tier tokens/minute limit.
+  geminiEmbedBatch:  Math.min(100, Math.max(1, parseInt(process.env.GEMINI_EMBED_BATCH || '20'))),
 
   ollamaLlmModel:    process.env.OLLAMA_LLM_MODEL || 'llama3.2',
   jwtSecret:         requireEnv('JWT_SECRET'),
