@@ -173,6 +173,13 @@ export async function getUserStats(userId: string) {
   return res.rows[0]
 }
 
+// ── Search index status (how much is embedded, and why not) ─────
+export async function getIndexStatus(repoId: string, userId: string) {
+  await getRepo(repoId, userId)   // 404 unless the user owns it
+  const { getVectorStatus } = await import('@services/vectorstore/chroma.rehydrate')
+  return getVectorStatus(repoId)
+}
+
 // ── Get status ────────────────────────────────────────────────────
 export async function getRepoStatus(jobId: string) {
   const res = await pool.query(

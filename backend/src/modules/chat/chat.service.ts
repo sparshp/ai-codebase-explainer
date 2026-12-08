@@ -1,5 +1,6 @@
 import { hybridRetrieve } from '@services/retriever/retriever.service'
-import { embedTexts } from '@services/embedder/embedder.service'
+import { embedTexts, embeddingPausedUntil } from '@services/embedder/embedder.service'
+import { getVectorStatus } from '@services/vectorstore/chroma.rehydrate'
 import { buildContext } from '@services/context/context.builder'
 import { mapCitations } from '@services/context/citation.mapper'
 import { generateAnswerLLM, generateStreamLLM } from '@services/llm/llm.factory'
@@ -13,6 +14,37 @@ import { RankedResult } from '@services/retriever/rrf'
 import { sanitizeUserQuestion, validateLlmOutput } from '@services/llm/prompt-guard'
 
 const STREAM_CHUNK_SIZE = 48
+
+const EMPTY_ANSWER =
+  'No answer was generated for this question. Please try again, or rephrase it.'
+
+function inAbout(date: Date): string {
+  const mins = Math.max(1, Math.round((date.getTime() - Date.now()) / 60000))
+  return mins < 90 ? `in about ${mins} min` : `in about ${Math.round(mins / 60)} h`
+}
+
+/**
+ * Plain-language warnings shown with an answer when search was degraded, so
+ * users know why an answer may be incomplete instead of guessing.
+ */
+async function searchNotices(repoId: string, semanticSearchFailed: boolean): Promise<string[]> {
+  const paused = embeddingPausedUntil()
+  if (semanticSearchFailed) {
+    return [paused
+      ? `Semantic search is paused: the daily embedding quota is used up (resets ${inAbout(paused)}). ` +
+        'This answer uses keyword search only and may miss relevant code.'
+      : 'Semantic search is unavailable right now, so this answer uses keyword search only and may miss relevant code.']
+  }
+  const st = await getVectorStatus(repoId).catch(() => null)
+  if (st && st.totalChunks > 0 && st.embeddedChunks < st.totalChunks) {
+    return [
+      `The search index for this repository is incomplete (${st.embeddedChunks} of ${st.totalChunks} code chunks). ` +
+      'Answers may miss some code until it finishes.' +
+      (paused ? ` Indexing resumes when the daily embedding quota resets (${inAbout(paused)}).` : '')
+    ]
+  }
+  return []
+}
 
 // ── Fetch conversation history ────────────────────────────────────
 async function getHistory(
@@ -35,12 +67,14 @@ async function retrieveWithExpansion(
   expandedQueries: string[],
   repoId:          string,
   intent:          QueryIntent
-): Promise<RankedResult[]> {
+): Promise<{ ranked: RankedResult[]; semanticSearchFailed: boolean }> {
   const allQueries = [resolvedQuery, ...expandedQueries]
   // If embedding fails (e.g. daily quota exhausted), answer with BM25 only
   // rather than failing the question.
+  let semanticSearchFailed = false
   const vectors: Array<number[] | null> = await embedTexts(allQueries, 'query').catch((err: any) => {
     logger.warn({ err: err.message, repoId }, 'Query embedding failed — answering with BM25 only')
+    semanticSearchFailed = true
     return allQueries.map(() => null)
   })
 
@@ -60,9 +94,10 @@ async function retrieveWithExpansion(
     }
   }
 
-  return Array.from(merged.values())
+  const ranked = Array.from(merged.values())
     .sort((a, b) => b.rrfScore - a.rrfScore)
     .slice(0, 10)
+  return { ranked, semanticSearchFailed }
 }
 
 async function maybeRerank(
@@ -87,7 +122,8 @@ function persistConversation(
   question:       string,
   answer:         string,
   citations:      Record<string, any>,
-  latencyMs:      number
+  latencyMs:      number,
+  cacheable = true   // don't cache degraded answers: they'd outlive the problem
 ): void {
   void pool.query(
     `INSERT INTO conversations
@@ -100,6 +136,7 @@ function persistConversation(
     ]
   ).catch(err => logger.warn({ err: err.message }, 'Failed to persist conversation'))
 
+  if (!cacheable) return
   void setCached(question, repoId, { answer, citations })
     .catch(err => logger.warn({ err: err.message }, 'Failed to cache response'))
 }
@@ -121,6 +158,7 @@ export async function queryRepo(
   citations:      Record<string, any>
   conversationId: string
   latencyMs:      number
+  notices:        string[]
 }> {
   const start = Date.now()
   const safeQuestion = sanitizeUserQuestion(question)
@@ -128,19 +166,21 @@ export async function queryRepo(
   const cached = !intentHint ? await getCached(safeQuestion, repoId) : null
   if (cached) {
     logger.info({ question: safeQuestion }, 'Cache hit')
-    return { ...cached, conversationId, latencyMs: Date.now() - start }
+    return { ...cached, conversationId, latencyMs: Date.now() - start, notices: [] }
   }
 
   const history  = conversationId ? await getHistory(conversationId, repoId) : []
   const analysed = await analyseQuery(safeQuestion, history, intentHint)
   logger.info({ question: safeQuestion, repoId, intent: analysed.intent }, 'Query received')
 
-  let ranked = await retrieveWithExpansion(
+  const retrieval = await retrieveWithExpansion(
     analysed.resolvedQuery,
     analysed.expandedQueries,
     repoId,
     analysed.intent
   )
+  let ranked = retrieval.ranked
+  const notices = await searchNotices(repoId, retrieval.semanticSearchFailed)
 
   if (ranked.length === 0) {
     return {
@@ -148,19 +188,25 @@ export async function queryRepo(
       citations: {},
       conversationId,
       latencyMs: Date.now() - start,
+      notices,
     }
   }
 
   ranked = await maybeRerank(analysed.resolvedQuery, ranked, analysed.intent)
 
   const { text: contextText, usedChunks } = buildContext(ranked)
-  const answer    = await generateAnswerLLM(analysed.resolvedQuery, contextText, analysed.intent)
-  const citations = mapCitations(answer, usedChunks)
+  const generated = await generateAnswerLLM(analysed.resolvedQuery, contextText, analysed.intent)
   const latencyMs = Date.now() - start
 
-  persistConversation(repoId, conversationId, safeQuestion, answer, citations, latencyMs)
+  if (!generated.trim()) {
+    logger.warn({ intent: analysed.intent, repoId }, 'LLM returned an empty answer')
+    return { answer: EMPTY_ANSWER, citations: {}, conversationId, latencyMs, notices }
+  }
+
+  const citations = mapCitations(generated, usedChunks)
+  persistConversation(repoId, conversationId, safeQuestion, generated, citations, latencyMs, notices.length === 0)
   logger.info({ latencyMs, intent: analysed.intent }, 'Query complete')
-  return { answer, citations, conversationId, latencyMs }
+  return { answer: generated, citations, conversationId, latencyMs, notices }
 }
 
 // ── Streaming query ───────────────────────────────────────────────
@@ -173,6 +219,7 @@ export async function* queryRepoStream(
   | { type: 'token';     token: string }
   | { type: 'citations'; citations: Record<string, any>; conversationId: string; latencyMs: number }
   | { type: 'error';     message: string }
+  | { type: 'notice';    level: 'warning'; message: string }
 > {
   const start = Date.now()
   const safeQuestion = sanitizeUserQuestion(question)
@@ -190,12 +237,15 @@ export async function* queryRepoStream(
   const analysed = await analyseQuery(safeQuestion, history, intentHint)
   logger.info({ question: safeQuestion, repoId, intent: analysed.intent }, 'Stream query received')
 
-  let ranked = await retrieveWithExpansion(
+  const retrieval = await retrieveWithExpansion(
     analysed.resolvedQuery,
     analysed.expandedQueries,
     repoId,
     analysed.intent
   )
+  let ranked = retrieval.ranked
+  const notices = await searchNotices(repoId, retrieval.semanticSearchFailed)
+  for (const message of notices) yield { type: 'notice', level: 'warning', message }
 
   if (ranked.length === 0) {
     const msg = "I couldn't find relevant code. Make sure the repo is indexed and try rephrasing."
@@ -229,6 +279,13 @@ export async function* queryRepoStream(
     return
   }
 
+  if (!fullResponse.trim()) {
+    logger.warn({ intent: analysed.intent, repoId }, 'LLM returned an empty answer (stream)')
+    yield* streamText(EMPTY_ANSWER)
+    yield { type: 'citations', citations: {}, conversationId, latencyMs: Date.now() - start }
+    return   // not persisted or cached
+  }
+
   const safeAnswer = validateLlmOutput(fullResponse)
   if (safeAnswer !== fullResponse) {
     yield {
@@ -242,5 +299,5 @@ export async function* queryRepoStream(
   const latencyMs = Date.now() - start
 
   yield { type: 'citations', citations, conversationId, latencyMs }
-  persistConversation(repoId, conversationId, safeQuestion, safeAnswer, citations, latencyMs)
+  persistConversation(repoId, conversationId, safeQuestion, safeAnswer, citations, latencyMs, notices.length === 0)
 }

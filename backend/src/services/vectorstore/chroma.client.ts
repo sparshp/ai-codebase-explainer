@@ -160,6 +160,16 @@ export async function queryVectors(
   })
 }
 
+/** Number of vectors stored for a repo (0 if it has no collection). */
+export async function countVectors(repoId: string): Promise<number> {
+  return withChroma(async () => {
+    const collectionId = await getCollectionId(collectionName(repoId))
+    if (!collectionId) return 0
+    const res = await axios.get(`${BASE()}/collections/${collectionId}/count`)
+    return Number(res.data) || 0
+  })
+}
+
 /** All vector ids stored for a repo (empty if it has no collection). */
 export async function listVectorIds(repoId: string): Promise<Set<string>> {
   return withChroma(async () => {
