@@ -9,7 +9,7 @@
 | Postgres | [Neon](https://neon.tech) |
 | Redis | [Upstash](https://upstash.com) |
 | LLM | [Groq](https://console.groq.com) |
-| Embeddings | [Google Gemini](https://aistudio.google.com/apikey) (free tier) |
+| Embeddings | [Mistral](https://console.mistral.ai) `codestral-embed` (free Experiment plan) — or Google Gemini |
 
 > Render free web services sleep after ~15 min idle (cold start ~30–60s).  
 > Chroma disk is ephemeral — app auto-rebuilds vectors from Postgres when needed.  
@@ -43,11 +43,21 @@ Do these in order and keep the values in a notes app:
 1. https://console.groq.com → API Keys → Create  
 2. → `GROQ_API_KEY`
 
-### 4. Google Gemini (embeddings)
+### 4. Embeddings: Mistral (recommended) or Google Gemini
+
+**Mistral** — `EMBED_PROVIDER=mistral`
+1. https://console.mistral.ai → sign up → **choose a plan: Experiment (free)** for the workspace (needs phone verification)  
+2. https://console.mistral.ai/api-keys → Create key → `MISTRAL_API_KEY`  
+3. Optional: `MISTRAL_EMBED_MODEL` (default `codestral-embed`, built for code; uses `EMBED_DIM`, default 768)
+
+> Without an active plan, embeddings fail with `402 You need a subscription to access this API` even though the key is valid.  
+> The free plan allows about 1 request/second; the app batches texts and paces requests, and retries on 429.
+
+**Gemini** — `EMBED_PROVIDER=gemini`
 1. https://aistudio.google.com/apikey → Create API key  
 2. → `GEMINI_API_KEY`
 
-> Free tier has per-minute and daily limits. Ingesting a large repo may pause and retry when it hits the per-minute limit (see API logs: `Gemini embed retry`).  
+> Gemini's free tier has per-minute and daily (1,000 requests) limits. Ingesting a large repo may pause and retry when it hits the per-minute limit (see API logs: `Gemini embed retry`).  
 > Switching embedding provider/model is safe: existing repos' vectors are rebuilt from Postgres automatically on first use (no GitHub re-fetch).
 
 ### 5. GitHub token (optional)
@@ -150,7 +160,7 @@ Dashboard **System** bar should show Postgres / Redis / Chroma.
 
 | Variable | Local | Production |
 |----------|--------|------------|
-| `EMBED_PROVIDER` | `ollama` | `gemini` |
+| `EMBED_PROVIDER` | `ollama` | `mistral` (or `gemini`) |
 | `LLM_PROVIDER` | `ollama` | `groq` |
 | `RUN_WORKER` | unset (separate process) | `true` |
 | `VITE_API_BASE_URL` | unset (Vite `/api` proxy) | Render API URL |
@@ -163,7 +173,8 @@ Dashboard **System** bar should show Postgres / Redis / Chroma.
 | Symptom | Fix |
 |---------|-----|
 | CORS blocked | `FRONTEND_URL` exact Vercel URL, no trailing slash; redeploy API |
-| Ingestion stuck | Check API logs for worker; Gemini / GitHub env set |
+| Ingestion stuck | Check API logs for worker; embedding key (Mistral/Gemini) / GitHub env set |
+| `Mistral embeddings need an active plan (402)` | Pick the free **Experiment** plan in console.mistral.ai for the workspace that owns `MISTRAL_API_KEY`, then **Re-index** |
 | Slow first hit | Free cold start — normal |
 | Empty answers after chroma sleep/redeploy | App rebuilds vectors from Postgres automatically |
 | `Gemini daily embedding quota exhausted` | Progress is saved. After the quota resets, click **Re-index** (or just ask a question) — only chunks without vectors are embedded |

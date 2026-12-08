@@ -19,7 +19,7 @@ Paste a repo URL → we index it (parse → chunk → embed) → you chat in Loo
 | **Streaming chat** | Server-Sent Events (SSE) with citation badges |
 | **Dashboard** | Repo list, stats, health checks, re-index, delete, history |
 | **Auth** | Email/password + JWT access & refresh tokens |
-| **Local or cloud AI** | Ollama locally; Groq + Google Gemini in production |
+| **Local or cloud AI** | Ollama locally; Groq + Mistral (or Google Gemini) in production |
 
 ---
 
@@ -74,7 +74,7 @@ Postgres is the source of truth for chunk text. If Chroma is wiped (e.g. free-ti
 | Database | PostgreSQL 16 (Neon in prod) |
 | Vectors | ChromaDB |
 | Queue | BullMQ + Redis (Upstash in prod) |
-| Embeddings | Ollama `nomic-embed-text` · Gemini `gemini-embedding-001` (768-d) · HF `sentence-transformers/all-mpnet-base-v2` |
+| Embeddings | Ollama `nomic-embed-text` · Mistral `codestral-embed` (768-d) · Gemini `gemini-embedding-001` (768-d) · HF `sentence-transformers/all-mpnet-base-v2` |
 | LLM | Ollama `llama3.2` · Groq `openai/gpt-oss-20b` |
 | Parsing | tree-sitter (JavaScript / TypeScript) |
 
@@ -177,12 +177,12 @@ Open **http://localhost:5173** → register → index a public GitHub repo → c
 | `REDIS_URL` | Redis / Upstash | `redis://localhost:6379` |
 | `CHROMA_URL` | Vector DB | `http://localhost:8000` |
 | `FRONTEND_URL` | CORS origin | `http://localhost:5173` |
-| `EMBED_PROVIDER` | `ollama` \| `gemini` \| `huggingface` | `ollama` |
+| `EMBED_PROVIDER` | `ollama` \| `mistral` \| `gemini` \| `huggingface` | `ollama` |
 | `LLM_PROVIDER` | `ollama` \| `groq` | `ollama` |
 | `JWT_SECRET` | Sign tokens (≥32 chars) | required |
 | `GITHUB_TOKEN` | Higher rate limits | optional |
 | `RUN_WORKER` | Run worker inside API | `false` locally |
-| `GEMINI_API_KEY` / `GROQ_API_KEY` | Cloud providers | prod |
+| `MISTRAL_API_KEY` / `GEMINI_API_KEY` / `GROQ_API_KEY` | Cloud providers | prod |
 | `ENABLE_RERANK` | LLM rerank (slow) | `false` |
 | `MAX_CONTEXT_TOKENS` | Context budget | `2500` |
 
@@ -242,7 +242,7 @@ Chat body:
 | Postgres | [Neon](https://neon.tech) |
 | Redis | [Upstash](https://upstash.com) (`rediss://`) |
 | LLM | [Groq](https://console.groq.com) |
-| Embeddings | [Google Gemini](https://aistudio.google.com/apikey) |
+| Embeddings | [Mistral](https://console.mistral.ai) (or [Google Gemini](https://aistudio.google.com/apikey)) |
 
 Step-by-step checklist (secrets, migrations, CORS, env): **[DEPLOY.md](./DEPLOY.md)**
 
@@ -250,7 +250,7 @@ Step-by-step checklist (secrets, migrations, CORS, env): **[DEPLOY.md](./DEPLOY.
 
 - Free Render services **sleep** after ~15 minutes idle (first request can take 30–60s).
 - Chroma disk is **ephemeral** — the app rebuilds vectors from Postgres when needed.
-- Embeddings use Gemini `gemini-embedding-001` at `EMBED_DIM=768`. Changing provider/model triggers an automatic vector rebuild from Postgres.
+- Embeddings use Mistral `codestral-embed` (or Gemini `gemini-embedding-001`) at `EMBED_DIM=768`. Changing provider/model triggers an automatic vector rebuild from Postgres.
 - Hugging Face (`EMBED_PROVIDER=huggingface`) still works but needs pre-paid Inference Providers credits.
 - Only **public** GitHub repos are supported without special token setup.
 

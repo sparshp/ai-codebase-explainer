@@ -281,6 +281,148 @@ async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number
   return vectors
 }
 
+// ── Mistral ────────────────────────────────────────────────────────────────
+// Free "Experiment" plan: ~1 request/second. Inputs are capped at 8k tokens each
+// and a request at ~16k tokens in total, so batches are also limited by size.
+const MISTRAL_URL = 'https://api.mistral.ai/v1/embeddings'
+const MISTRAL_MAX_CHARS = 12000           // per text  (~3–4k tokens of code)
+const MISTRAL_BATCH_CHARS = 36000         // per request (~10–12k tokens)
+const MISTRAL_MIN_INTERVAL_MS = 1100
+const MISTRAL_MAX_ATTEMPTS = 6
+let mistralLastCallAt = 0
+
+/** Only codestral-embed accepts output_dimension; mistral-embed is always 1024-d. */
+function mistralSupportsDimension(model: string): boolean {
+  return /codestral-embed/i.test(model)
+}
+
+function mistralErrorDetail(err: any): string {
+  const d = err?.response?.data
+  const msg = d?.message || d?.detail?.[0]?.msg || (typeof d?.detail === 'string' ? d.detail : '') || formatHfError(err)
+  return String(msg).replace(/\.\s*$/, '')
+}
+
+function mistralRetryAfterMs(err: any): number | null {
+  const h = err?.response?.headers?.['retry-after']
+  const n = h != null ? parseFloat(h) : NaN
+  return Number.isFinite(n) ? n * 1000 : null
+}
+
+/** Split texts into requests that respect both the count and the size limit. */
+function mistralBatches(texts: string[]): string[][] {
+  const batches: string[][] = []
+  let cur: string[] = []
+  let chars = 0
+  for (const t of texts) {
+    if (cur.length && (cur.length >= config.mistralEmbedBatch || chars + t.length > MISTRAL_BATCH_CHARS)) {
+      batches.push(cur); cur = []; chars = 0
+    }
+    cur.push(t); chars += t.length
+  }
+  if (cur.length) batches.push(cur)
+  return batches
+}
+
+async function embedWithMistral(texts: string[]): Promise<number[][]> {
+  if (!config.mistralApiKey) {
+    throw new Error(
+      'MISTRAL_API_KEY is required when EMBED_PROVIDER=mistral. ' +
+      'Create a key at https://console.mistral.ai/api-keys'
+    )
+  }
+
+  const model = config.mistralEmbedModel
+  const vectors: number[][] = []
+  let done = 0
+
+  for (const raw of mistralBatches(texts.map(t => t.slice(0, MISTRAL_MAX_CHARS)))) {
+    let batch = raw
+    let attempts = 0
+
+    while (true) {
+      const wait = mistralLastCallAt + MISTRAL_MIN_INTERVAL_MS - Date.now()
+      if (wait > 0) await sleep(wait)
+      mistralLastCallAt = Date.now()
+
+      try {
+        const res = await axios.post(
+          MISTRAL_URL,
+          {
+            model,
+            input: batch,
+            ...(mistralSupportsDimension(model) ? { output_dimension: config.embedDim } : {}),
+          },
+          {
+            headers: {
+              Authorization:  `Bearer ${config.mistralApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            timeout: 120000,
+          }
+        )
+
+        const data: Array<{ embedding: number[]; index?: number }> = res.data?.data || []
+        if (data.length !== batch.length) {
+          throw new Error(`Mistral returned ${data.length} embeddings for ${batch.length} inputs`)
+        }
+        const ordered = [...data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+        for (const e of ordered) vectors.push(l2Normalize(e.embedding))
+        done += batch.length
+        break
+      } catch (err: any) {
+        attempts++
+        const status = err?.response?.status
+        const detail = mistralErrorDetail(err)
+
+        if (status === 401 || status === 403) {
+          throw new Error(
+            `Mistral rejected the API key (${status}): ${detail}. ` +
+            'Create a key at https://console.mistral.ai/api-keys and set MISTRAL_API_KEY.'
+          )
+        }
+        if (status === 402) {
+          throw new Error(
+            `Mistral embeddings need an active plan (402): ${detail}. ` +
+            'In console.mistral.ai choose a plan (the free "Experiment" plan is enough) for the key\'s workspace.'
+          )
+        }
+        if (status === 404) {
+          throw new Error(`Mistral model "${model}" not found (404): ${detail}. Set MISTRAL_EMBED_MODEL.`)
+        }
+        if (status === 400 || status === 422) {
+          // Most likely the request is too large in tokens: split it and retry
+          if (batch.length > 1 && /token|too (large|long)|exceed/i.test(detail)) {
+            const half = Math.ceil(batch.length / 2)
+            const first = await embedWithMistral(batch.slice(0, half))
+            const rest  = await embedWithMistral(batch.slice(half))
+            vectors.push(...first, ...rest)
+            done += batch.length
+            break
+          }
+          throw new Error(
+            `Mistral bad request (${status}) for model "${model}": ${detail}. ` +
+            'Check MISTRAL_EMBED_MODEL and EMBED_DIM.'
+          )
+        }
+        if (attempts >= MISTRAL_MAX_ATTEMPTS) {
+          throw new Error(`Mistral embed failed (${status ?? 'network'}): ${detail}`)
+        }
+
+        const waitMs = status === 429
+          ? Math.min(mistralRetryAfterMs(err) ?? 5000 * attempts, 60000)
+          : 2000 * attempts
+        logger.warn(
+          { attempt: attempts, status, error: detail, waitMs, done, total: texts.length },
+          'Mistral embed retry'
+        )
+        await sleep(waitMs)
+      }
+    }
+  }
+
+  return vectors
+}
+
 /**
  * Identifies the embedding space. Stored on each Chroma collection so vectors
  * made by a different provider/model/dimension are detected and rebuilt.
@@ -288,6 +430,8 @@ async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number
 export function embedModelId(): string {
   switch (config.embedProvider) {
     case 'gemini':      return `gemini:${config.geminiEmbedModel}:${config.embedDim}`
+    case 'mistral':     return `mistral:${config.mistralEmbedModel}:${
+      mistralSupportsDimension(config.mistralEmbedModel) ? config.embedDim : 'native'}`
     case 'huggingface': return `huggingface:${config.hfEmbedModel}`
     default:            return `ollama:${config.ollamaEmbedModel}`
   }
@@ -300,6 +444,9 @@ export async function embedTexts(texts: string[], task: EmbedTask = 'document'):
 
   if (config.embedProvider === 'gemini') {
     return embedWithGemini(safe, task)
+  }
+  if (config.embedProvider === 'mistral') {
+    return embedWithMistral(safe)
   }
   if (config.embedProvider === 'huggingface') {
     return embedWithHuggingFace(safe)

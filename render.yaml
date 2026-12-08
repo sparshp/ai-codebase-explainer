@@ -34,7 +34,7 @@ services:
       - key: LLM_PROVIDER
         value: groq
       - key: EMBED_PROVIDER
-        value: gemini
+        value: mistral
       - key: JWT_SECRET
         generateValue: true
       - key: DATABASE_URL
@@ -44,6 +44,8 @@ services:
       - key: FRONTEND_URL
         sync: false
       - key: GROQ_API_KEY
+        sync: false
+      - key: MISTRAL_API_KEY
         sync: false
       - key: GEMINI_API_KEY
         sync: false
