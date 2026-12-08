@@ -9,7 +9,7 @@
 | Postgres | [Neon](https://neon.tech) |
 | Redis | [Upstash](https://upstash.com) |
 | LLM | [Groq](https://console.groq.com) |
-| Embeddings | [Hugging Face](https://huggingface.co/settings/tokens) |
+| Embeddings | [Google Gemini](https://aistudio.google.com/apikey) (free tier) |
 
 > Render free web services sleep after ~15 min idle (cold start ~30–60s).  
 > Chroma disk is ephemeral — app auto-rebuilds vectors from Postgres when needed.  
@@ -43,9 +43,12 @@ Do these in order and keep the values in a notes app:
 1. https://console.groq.com → API Keys → Create  
 2. → `GROQ_API_KEY`
 
-### 4. Hugging Face
-1. https://huggingface.co/settings/tokens → Create token (Read)  
-2. → `HF_API_KEY`
+### 4. Google Gemini (embeddings)
+1. https://aistudio.google.com/apikey → Create API key  
+2. → `GEMINI_API_KEY`
+
+> Free tier has per-minute and daily limits. Ingesting a large repo may pause and retry when it hits the per-minute limit (see API logs: `Gemini embed retry`).  
+> Switching embedding provider/model is safe: existing repos' vectors are rebuilt from Postgres automatically on first use (no GitHub re-fetch).
 
 ### 5. GitHub token (optional)
 - Public repos: skip  
@@ -95,7 +98,7 @@ npm run db:migrate
 DATABASE_URL=...neon...
 REDIS_URL=...upstash rediss...
 GROQ_API_KEY=gsk_...
-HF_API_KEY=hf_...
+GEMINI_API_KEY=AIza...
 GITHUB_TOKEN=           # optional
 FRONTEND_URL=https://YOUR-APP.vercel.app   # set after Vercel (step F), then redeploy API
 ```
@@ -147,7 +150,7 @@ Dashboard **System** bar should show Postgres / Redis / Chroma.
 
 | Variable | Local | Production |
 |----------|--------|------------|
-| `EMBED_PROVIDER` | `ollama` | `huggingface` |
+| `EMBED_PROVIDER` | `ollama` | `gemini` |
 | `LLM_PROVIDER` | `ollama` | `groq` |
 | `RUN_WORKER` | unset (separate process) | `true` |
 | `VITE_API_BASE_URL` | unset (Vite `/api` proxy) | Render API URL |
@@ -160,7 +163,7 @@ Dashboard **System** bar should show Postgres / Redis / Chroma.
 | Symptom | Fix |
 |---------|-----|
 | CORS blocked | `FRONTEND_URL` exact Vercel URL, no trailing slash; redeploy API |
-| Ingestion stuck | Check API logs for worker; HF / GitHub / Redis env set |
+| Ingestion stuck | Check API logs for worker; Gemini / GitHub env set |
 | Slow first hit | Free cold start — normal |
 | Empty answers after chroma sleep/redeploy | App rebuilds vectors from Postgres automatically |
 | Health chroma down | Hit chroma URL once to wake it, retry `/health` |

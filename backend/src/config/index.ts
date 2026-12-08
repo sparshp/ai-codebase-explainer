@@ -7,6 +7,20 @@ function requireEnv(key: string): string {
   return val
 }
 
+/**
+ * Read an env var that must be one of `allowed`. An unknown value used to fall
+ * through silently to Ollama (e.g. EMBED_PROVIDER=gemini on an old build), so
+ * fail at startup with a clear message instead.
+ */
+function oneOf<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+  const raw = process.env[key]?.trim().toLowerCase()
+  if (!raw) return fallback
+  if (!(allowed as readonly string[]).includes(raw)) {
+    throw new Error(`Invalid ${key}="${process.env[key]}". Expected one of: ${allowed.join(', ')}`)
+  }
+  return raw as T
+}
+
 const nodeEnv = process.env.NODE_ENV || 'development'
 const isProd  = nodeEnv === 'production'
 
@@ -52,14 +66,18 @@ export const config = {
   chromaUrl:         normalizeChromaUrl(process.env.CHROMA_URL || 'http://localhost:8000'),
   frontendUrl:       process.env.FRONTEND_URL || 'http://localhost:5173',
 
-  // Embeddings — ollama (local) or huggingface (cloud)
-  embedProvider:     process.env.EMBED_PROVIDER || (isProd ? 'huggingface' : 'ollama'),
+  // Embeddings — ollama (local), gemini (cloud, free tier) or huggingface (cloud, paid credits)
+  embedProvider:     oneOf('EMBED_PROVIDER', ['ollama', 'gemini', 'huggingface'] as const, isProd ? 'gemini' : 'ollama'),
   ollamaUrl:         process.env.OLLAMA_URL || 'http://localhost:11434',
   ollamaEmbedModel:  process.env.OLLAMA_EMBED_MODEL || 'nomic-embed-text',
   hfApiKey:          process.env.HF_API_KEY || '',
   // Nomic often returns 400 on HF serverless — use a widely supported 768-d model
   hfEmbedModel:      process.env.HF_EMBED_MODEL || 'sentence-transformers/all-mpnet-base-v2',
   embedDim:          parseInt(process.env.EMBED_DIM || '768'),
+  geminiApiKey:      process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '',
+  geminiEmbedModel:  process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001',
+  // Texts per batchEmbedContents call. Small batches stay under the free-tier tokens/minute limit.
+  geminiEmbedBatch:  Math.min(100, Math.max(1, parseInt(process.env.GEMINI_EMBED_BATCH || '20'))),
 
   ollamaLlmModel:    process.env.OLLAMA_LLM_MODEL || 'llama3.2',
   jwtSecret:         requireEnv('JWT_SECRET'),
@@ -67,7 +85,7 @@ export const config = {
   jwtRefreshExpiry:  process.env.JWT_REFRESH_EXPIRY || '7d',
   githubToken:       process.env.GITHUB_TOKEN || '',
 
-  llmProvider:       process.env.LLM_PROVIDER || (isProd ? 'groq' : 'ollama'),
+  llmProvider:       oneOf('LLM_PROVIDER', ['ollama', 'groq'] as const, isProd ? 'groq' : 'ollama'),
   groqApiKey:        process.env.GROQ_API_KEY || '',
   // llama-3.1-8b-instant shut down for free/dev tiers (Aug 2026) → openai/gpt-oss-20b
   groqLlmModel:      process.env.GROQ_LLM_MODEL || 'openai/gpt-oss-20b',
@@ -75,6 +93,16 @@ export const config = {
   enableRerank:      process.env.ENABLE_RERANK === 'true',
   maxExpandedQueries: parseInt(process.env.MAX_EXPANDED_QUERIES || '1'),
   maxContextTokens:  parseInt(process.env.MAX_CONTEXT_TOKENS || '2500'),
+}
+
+// Fail fast if the chosen cloud provider has no key (otherwise every ingest/chat fails later)
+const requiredKeys: Array<[needed: boolean, key: string, present: boolean, setting: string]> = [
+  [config.embedProvider === 'gemini',      'GEMINI_API_KEY', !!config.geminiApiKey, 'EMBED_PROVIDER=gemini'],
+  [config.embedProvider === 'huggingface', 'HF_API_KEY',     !!config.hfApiKey,     'EMBED_PROVIDER=huggingface'],
+  [config.llmProvider   === 'groq',        'GROQ_API_KEY',   !!config.groqApiKey,   'LLM_PROVIDER=groq'],
+]
+for (const [needed, key, present, setting] of requiredKeys) {
+  if (needed && !present) throw new Error(`${key} is required when ${setting}`)
 }
 
 /** Allowed browser origins for CORS (dev + deployed frontend). */

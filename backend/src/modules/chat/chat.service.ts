@@ -37,7 +37,7 @@ async function retrieveWithExpansion(
   intent:          QueryIntent
 ): Promise<RankedResult[]> {
   const allQueries = [resolvedQuery, ...expandedQueries]
-  const vectors    = await embedTexts(allQueries)
+  const vectors    = await embedTexts(allQueries, 'query')
 
   const allResults = await Promise.all(
     allQueries.map((query, i) =>

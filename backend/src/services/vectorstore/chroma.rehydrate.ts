@@ -1,18 +1,29 @@
 import { pool } from '@config/database'
 import { embedTexts } from '@services/embedder/embedder.service'
-import { upsertChunks, collectionExists } from '@services/vectorstore/chroma.client'
+import { upsertChunks, collectionExists, collectionModelMismatch, deleteCollection } from '@services/vectorstore/chroma.client'
+import { embedModelId } from '@services/embedder/embedder.service'
 import { Chunk } from '@services/chunker/chunker.service'
 import { logger } from '@utils/logger'
 
 const inFlight = new Map<string, Promise<number>>()
 
-/** True if Postgres has chunks but Chroma has no collection (common after Docker restart). */
+/**
+ * True if Postgres has chunks but Chroma has no usable collection: missing
+ * (common after Docker restart) or built with a different embedding model
+ * (e.g. after switching EMBED_PROVIDER). A mismatched collection is deleted.
+ */
 export async function needsVectorRebuild(repoId: string): Promise<boolean> {
   const { rows } = await pool.query(
     `SELECT COUNT(*)::int AS n FROM chunks WHERE repo_id = $1::uuid`,
     [repoId]
   )
   if ((rows[0]?.n || 0) === 0) return false
+
+  if (await collectionModelMismatch(repoId)) {
+    logger.info({ repoId, embedModel: embedModelId() }, 'Embedding model changed — rebuilding vectors')
+    await deleteCollection(repoId)
+    return true
+  }
   return !(await collectionExists(repoId))
 }
 

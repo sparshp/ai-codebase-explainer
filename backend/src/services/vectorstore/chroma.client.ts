@@ -3,6 +3,7 @@ import { config } from '@config/index'
 import { Chunk } from '@services/chunker/chunker.service'
 import { logger } from '@utils/logger'
 import { ensureChromaAwake, markChromaDown } from '@config/chroma'
+import { embedModelId } from '@services/embedder/embedder.service'
 
 const BASE = () => `${config.chromaUrl}/api/v2/tenants/default_tenant/databases/default_database`
 
@@ -11,6 +12,8 @@ function collectionName(repoId: string): string {
 }
 
 const collectionIdCache = new Map<string, string>()
+// Embedding model each collection was built with (metadata.embed_model; null = untagged/legacy)
+const collectionModelCache = new Map<string, string | null>()
 
 async function withChroma<T>(fn: () => Promise<T>): Promise<T> {
   const awake = await ensureChromaAwake()
@@ -33,9 +36,10 @@ async function withChroma<T>(fn: () => Promise<T>): Promise<T> {
 
 // ── helpers ──────────────────────────────────────────────────────
 
-function cacheCollectionId(name: string, id: string): string {
-  collectionIdCache.set(name, id)
-  return id
+function cacheCollection(name: string, data: { id: string; metadata?: Record<string, any> | null }): string {
+  collectionIdCache.set(name, data.id)
+  collectionModelCache.set(name, data.metadata?.embed_model ?? null)
+  return data.id
 }
 
 async function getOrCreateCollection(name: string): Promise<string> {
@@ -45,7 +49,7 @@ async function getOrCreateCollection(name: string): Promise<string> {
   // Try to get existing collection
   try {
     const res = await axios.get(`${BASE()}/collections/${name}`)
-    return cacheCollectionId(name, res.data.id)
+    return cacheCollection(name, res.data)
   } catch (err: any) {
     if (err?.response?.status !== 404) throw err
   }
@@ -53,10 +57,10 @@ async function getOrCreateCollection(name: string): Promise<string> {
   // Create new collection
   const res = await axios.post(`${BASE()}/collections`, {
     name,
-    metadata: { 'hnsw:space': 'cosine' },
+    metadata: { 'hnsw:space': 'cosine', embed_model: embedModelId() },
     get_or_create: true,
   })
-  return cacheCollectionId(name, res.data.id)
+  return cacheCollection(name, res.data)
 }
 
 async function getCollectionId(name: string): Promise<string | null> {
@@ -65,7 +69,7 @@ async function getCollectionId(name: string): Promise<string | null> {
 
   try {
     const res = await axios.get(`${BASE()}/collections/${name}`)
-    return cacheCollectionId(name, res.data.id)
+    return cacheCollection(name, res.data)
   } catch {
     return null
   }
@@ -74,6 +78,18 @@ async function getCollectionId(name: string): Promise<string | null> {
 export async function collectionExists(repoId: string): Promise<boolean> {
   const id = await getCollectionId(collectionName(repoId))
   return id != null
+}
+
+/**
+ * True if the repo's collection was built with a different embedding model
+ * (or predates model tagging). Its vectors can't be compared with new query
+ * vectors, so it must be rebuilt. False if it matches or doesn't exist.
+ */
+export async function collectionModelMismatch(repoId: string): Promise<boolean> {
+  const name = collectionName(repoId)
+  const id   = await getCollectionId(name)
+  if (!id) return false
+  return collectionModelCache.get(name) !== embedModelId()
 }
 
 // ── public API ───────────────────────────────────────────────────
@@ -150,11 +166,14 @@ export async function deleteCollection(repoId: string): Promise<void> {
     const collectionId = await getCollectionId(name)
     if (!collectionId) return
     try {
-      await axios.delete(`${BASE()}/collections/${collectionId}`)
-    } catch {
-      // ignore if already gone
+      // Chroma v2 deletes by collection NAME (deleting by id returns 404)
+      await axios.delete(`${BASE()}/collections/${name}`)
+    } catch (err: any) {
+      // ignore if already gone; anything else means stale vectors would linger
+      if (err?.response?.status !== 404) throw err
     } finally {
       collectionIdCache.delete(name)
+      collectionModelCache.delete(name)
     }
   })
 }

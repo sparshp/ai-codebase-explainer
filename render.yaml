@@ -34,7 +34,7 @@ services:
       - key: LLM_PROVIDER
         value: groq
       - key: EMBED_PROVIDER
-        value: huggingface
+        value: gemini
       - key: JWT_SECRET
         generateValue: true
       - key: DATABASE_URL
@@ -45,7 +45,7 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
-      - key: HF_API_KEY
+      - key: GEMINI_API_KEY
         sync: false
       - key: GITHUB_TOKEN
         sync: false
