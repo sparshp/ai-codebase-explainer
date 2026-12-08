@@ -86,8 +86,13 @@ export function sanitizeMermaidCode(raw: string): string {
   return code.trim()
 }
 
+/**
+ * Mermaid's error diagram (only drawn if error rendering is ever re-enabled).
+ * Match its markup, not plain class names: every Mermaid SVG embeds a stylesheet
+ * containing `.error-icon{...}`, so a bare text match flagged all diagrams as broken.
+ */
 function looksLikeMermaidErrorSvg(svg: string): boolean {
-  return /syntax error/i.test(svg) || /error-icon|mermaid-error/i.test(svg)
+  return /aria-roledescription="error"/i.test(svg) || /<text[^>]*class="error-text"[^>]*>\s*Syntax error/i.test(svg)
 }
 
 interface Props {
