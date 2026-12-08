@@ -11,6 +11,20 @@ import {
 
 const groq = new Groq({ apiKey: config.groqApiKey })
 
+/**
+ * gpt-oss models "think" before answering, and those reasoning tokens count
+ * against max_tokens. With default effort they can use the whole budget, so
+ * the answer comes back empty or cut off. Keep reasoning short and leave room.
+ */
+const isReasoningModel = /gpt-oss/i.test(config.groqLlmModel)
+const REASONING_HEADROOM = 512
+
+function completionOptions(intent: QueryIntent) {
+  return isReasoningModel
+    ? { max_tokens: maxTokensForIntent(intent) + REASONING_HEADROOM, reasoning_effort: 'low' as const }
+    : { max_tokens: maxTokensForIntent(intent) }
+}
+
 export async function generateAnswerGroq(
   question: string,
   context:  string,
@@ -23,7 +37,7 @@ export async function generateAnswerGroq(
 
   const res = await groq.chat.completions.create({
     model:       config.groqLlmModel,
-    max_tokens:  maxTokensForIntent(intent),
+    ...completionOptions(intent),
     temperature: 0.1,
     messages: [
       { role: 'system', content: systemPrompt },
@@ -31,7 +45,11 @@ export async function generateAnswerGroq(
     ],
   })
 
-  return validateLlmOutput(res.choices[0]?.message?.content || '')
+  const choice = res.choices[0]
+  if (choice?.finish_reason === 'length') {
+    logger.warn({ intent, model: config.groqLlmModel }, 'Groq answer hit max_tokens — may be truncated')
+  }
+  return validateLlmOutput(choice?.message?.content || '')
 }
 
 export async function* generateStreamGroq(
@@ -56,7 +74,7 @@ export async function* generateStreamGroq(
 
   const stream = await groq.chat.completions.create({
     model:       config.groqLlmModel,
-    max_tokens:  maxTokensForIntent(intent),
+    ...completionOptions(intent),
     temperature: 0.1,
     stream:      true,
     messages,

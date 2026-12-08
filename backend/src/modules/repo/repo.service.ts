@@ -202,13 +202,14 @@ export async function reindexRepo(repoId: string, userId: string) {
   )
   const jobId = jobRes.rows[0].id
 
-  // Full re-index: incremental skips when Postgres SHAs match but Chroma is empty
+  // Incremental: finishes any missing vectors first (resumes an interrupted
+  // run without re-embedding), then picks up changed files from GitHub.
   await addIngestionJob({
     repoId,
     jobId,
     repoUrl:     repo.url,
     branch:      repo.branch,
-    incremental: false,
+    incremental: true,
   })
 
   return { jobId }

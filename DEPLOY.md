@@ -166,4 +166,5 @@ Dashboard **System** bar should show Postgres / Redis / Chroma.
 | Ingestion stuck | Check API logs for worker; Gemini / GitHub env set |
 | Slow first hit | Free cold start — normal |
 | Empty answers after chroma sleep/redeploy | App rebuilds vectors from Postgres automatically |
+| `Gemini daily embedding quota exhausted` | Progress is saved. After the quota resets, click **Re-index** (or just ask a question) — only chunks without vectors are embedded |
 | Health chroma down | Hit chroma URL once to wake it, retry `/health` |

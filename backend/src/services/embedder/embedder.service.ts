@@ -172,7 +172,15 @@ function isDailyQuota(err: any): boolean {
   return /per\s*day|PerDay/i.test(text)
 }
 
+// After a daily-quota 429, skip calling Gemini until Google says it resets.
+let geminiDailyQuotaResetAt = 0
+let geminiDailyQuotaMessage = ''
+
 async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number[][]> {
+  if (Date.now() < geminiDailyQuotaResetAt) {
+    const mins = Math.ceil((geminiDailyQuotaResetAt - Date.now()) / 60000)
+    throw new Error(`${geminiDailyQuotaMessage} (resets in about ${mins} min)`)
+  }
   if (!config.geminiApiKey) {
     throw new Error(
       'GEMINI_API_KEY is required when EMBED_PROVIDER=gemini. ' +
@@ -241,10 +249,12 @@ async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number
           throw new Error(`Gemini model "${model}" not found (404): ${detail}. Set GEMINI_EMBED_MODEL.`)
         }
         if (status === 429 && isDailyQuota(err)) {
-          throw new Error(
-            `Gemini daily embedding quota exhausted: ${detail}. ` +
-            'It resets daily; wait or enable billing on the Google AI Studio project.'
-          )
+          geminiDailyQuotaResetAt = Date.now() + (geminiRetryDelaySeconds(err) ?? 3600) * 1000
+          geminiDailyQuotaMessage =
+            'Gemini daily embedding quota exhausted. It resets daily; ' +
+            'enable billing on the Google AI Studio project to raise it'
+          throw new Error(`Gemini daily embedding quota exhausted: ${detail}. ` +
+            'It resets daily; wait or enable billing on the Google AI Studio project.')
         }
         if (attempts >= GEMINI_MAX_ATTEMPTS) {
           throw new Error(`Gemini embed failed (${status ?? 'network'}): ${detail}`)

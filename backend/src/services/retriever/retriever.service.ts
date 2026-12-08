@@ -4,7 +4,7 @@ import { rrfFuse, RankedResult } from './rrf'
 import { pool } from '@config/database'
 import { logger } from '@utils/logger'
 import { QueryIntent } from '@modules/chat/query.analyser'
-import { needsVectorRebuild, rebuildVectorsFromPostgres } from '@services/vectorstore/chroma.rehydrate'
+import { needsVectorRebuild, rebuildVectorsFromPostgres, isRebuilding } from '@services/vectorstore/chroma.rehydrate'
 
 function extractSearchTerms(query: string): string[] {
   const stop = new Set([
@@ -91,14 +91,25 @@ async function bm25Search(
   }
 }
 
+/**
+ * Start building any missing vectors in the background. Doesn't wait for it:
+ * on a free-tier embedding quota a large repo can take tens of minutes, so the
+ * question is answered now from the vectors that exist, plus BM25.
+ */
 async function ensureVectors(repoId: string): Promise<void> {
+  if (isRebuilding(repoId)) return
   try {
-    if (await needsVectorRebuild(repoId)) {
-      await rebuildVectorsFromPostgres(repoId)
-    }
+    // Awaited: quick, and drops a collection built with another embedding model
+    // before it's queried with incompatible vectors.
+    if (!(await needsVectorRebuild(repoId))) return
   } catch (err: any) {
-    logger.warn({ err: err.message, repoId }, 'Chroma rehydrate failed — continuing with BM25 only')
+    logger.warn({ err: err.message, repoId }, 'Vector check failed — continuing')
+    return
   }
+  logger.info({ repoId }, 'Some chunks have no vectors — building in background')
+  rebuildVectorsFromPostgres(repoId).catch((err: any) =>
+    logger.warn({ err: err.message, repoId }, 'Background vector build stopped — continuing with partial vectors + BM25')
+  )
 }
 
 export async function hybridRetrieve(
@@ -106,17 +117,22 @@ export async function hybridRetrieve(
   repoId:      string,
   topK:        number = 8,
   intent:      QueryIntent = 'ARCHITECTURE',
-  queryVector?: number[]
+  queryVector?: number[] | null   // null = embedding unavailable → BM25 only
 ): Promise<RankedResult[]> {
   // Rebuild Chroma from Postgres if Docker wiped the vector store
   await ensureVectors(repoId)
 
   const [queryVec, bm25] = await Promise.all([
-    queryVector ? Promise.resolve(queryVector) : embedSingle(query),
+    queryVector !== undefined
+      ? Promise.resolve(queryVector)
+      : embedSingle(query).catch((err: any) => {
+          logger.warn({ err: err.message, repoId }, 'Query embedding failed — using BM25 only')
+          return null
+        }),
     bm25Search(query, repoId, 20),
   ])
 
-  let vectorResults = await queryVectors(repoId, queryVec, 20)
+  const vectorResults = queryVec ? await queryVectors(repoId, queryVec, 20) : []
 
   // If still empty after embed (race), try BM25-only
   if (vectorResults.length === 0 && bm25.length === 0) {

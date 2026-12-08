@@ -160,6 +160,39 @@ export async function queryVectors(
   })
 }
 
+/** All vector ids stored for a repo (empty if it has no collection). */
+export async function listVectorIds(repoId: string): Promise<Set<string>> {
+  return withChroma(async () => {
+    const collectionId = await getCollectionId(collectionName(repoId))
+    const ids = new Set<string>()
+    if (!collectionId) return ids
+
+    const PAGE = 1000
+    for (let offset = 0; ; offset += PAGE) {
+      const res = await axios.post(`${BASE()}/collections/${collectionId}/get`, {
+        include: [], limit: PAGE, offset,
+      })
+      const page: string[] = res.data?.ids || []
+      page.forEach(id => ids.add(id))
+      if (page.length < PAGE) break
+    }
+    return ids
+  })
+}
+
+/** Delete specific vectors (e.g. chunks of files that changed or were removed). */
+export async function deleteVectors(repoId: string, ids: string[]): Promise<void> {
+  if (ids.length === 0) return
+  await withChroma(async () => {
+    const collectionId = await getCollectionId(collectionName(repoId))
+    if (!collectionId) return
+    const BATCH = 500
+    for (let i = 0; i < ids.length; i += BATCH) {
+      await axios.post(`${BASE()}/collections/${collectionId}/delete`, { ids: ids.slice(i, i + BATCH) })
+    }
+  })
+}
+
 export async function deleteCollection(repoId: string): Promise<void> {
   await withChroma(async () => {
     const name         = collectionName(repoId)
