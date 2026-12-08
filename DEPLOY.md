@@ -36,6 +36,9 @@ Do these in order and keep the values in a notes app:
 1. https://upstash.com → Create Redis (TLS)  
 2. Copy Redis URL (`rediss://...`) → `REDIS_URL`
 
+> Redis is optional — if it's missing or down the API keeps running (no cache/rate limiting; ingestion runs in-process).  
+> Free Upstash DBs are **deleted after 14 days of inactivity**. Hitting `/health` daily (e.g. UptimeRobot) keeps it active, since that pings Redis.
+
 ### 3. Groq
 1. https://console.groq.com → API Keys → Create  
 2. → `GROQ_API_KEY`

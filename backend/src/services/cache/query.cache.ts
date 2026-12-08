@@ -1,5 +1,5 @@
 
-import { redis } from '@config/redis'
+import { redis, isRedisReady } from '@config/redis'
 import { sha256 } from '@utils/hash'
 import { logger } from '@utils/logger'
 
@@ -14,6 +14,7 @@ export async function getCached(
   question: string,
   repoId:   string
 ): Promise<{ answer: string; citations: Record<string, any> } | null> {
+  if (!redis || !isRedisReady()) return null
   try {
     const key = cacheKey(question, repoId)
     const raw = await redis.get(key)
@@ -30,6 +31,7 @@ export async function setCached(
   repoId:    string,
   response:  { answer: string; citations: Record<string, any> }
 ): Promise<void> {
+  if (!redis || !isRedisReady()) return
   try {
     const key = cacheKey(question, repoId)
     await redis.set(key, JSON.stringify(response), 'EX', TTL_SECONDS)
@@ -41,8 +43,13 @@ export async function setCached(
 
 export async function invalidateRepo(repoId: string): Promise<void> {
   // When a repo is re-indexed, clear all its cached queries
-  const keys = await redis.keys(`qcache:*`)
-  // Simple approach: clear all cache on re-index
-  // Production: use Redis SCAN with tag-based invalidation
-  if (keys.length > 0) await redis.del(...keys)
+  if (!redis || !isRedisReady()) return
+  try {
+    const keys = await redis.keys(`qcache:*`)
+    // Simple approach: clear all cache on re-index
+    // Production: use Redis SCAN with tag-based invalidation
+    if (keys.length > 0) await redis.del(...keys)
+  } catch (err: any) {
+    logger.warn({ err: err.message }, 'Cache invalidation failed')
+  }
 }

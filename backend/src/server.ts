@@ -33,7 +33,7 @@ async function runMigrations() {
 async function start() {
   // Required for serving traffic — keep this fast so Render health checks pass
   await connectDB()
-  await connectRedis()
+  await connectRedis()   // optional — never throws; app runs without Redis
   await runMigrations()
 
   // Chroma is optional at boot (free tier sleeps / rate-limits). Don't block listen().
@@ -43,7 +43,7 @@ async function start() {
   if (process.env.RUN_WORKER === 'true') {
     const { startIngestionWorker } = await import('@workers/ingestion.worker')
     worker = startIngestionWorker()
-    logger.info('Ingestion worker running inside API process')
+    if (worker) logger.info('Ingestion worker running inside API process')
   }
 
   const app = createApp()

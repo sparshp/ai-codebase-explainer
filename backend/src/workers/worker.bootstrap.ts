@@ -12,6 +12,11 @@ async function start() {
   await connectRedis()
   await connectChroma()
   const worker = startIngestionWorker()
+  if (!worker) {
+    // Standalone worker is pointless without Redis — the API runs jobs in-process instead.
+    logger.error('REDIS_URL not set — standalone worker needs Redis. Exiting.')
+    process.exit(1)
+  }
 
   process.on('SIGTERM', async () => {
     logger.info('SIGTERM — closing worker')
