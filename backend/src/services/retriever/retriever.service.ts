@@ -117,17 +117,22 @@ export async function hybridRetrieve(
   repoId:      string,
   topK:        number = 8,
   intent:      QueryIntent = 'ARCHITECTURE',
-  queryVector?: number[]
+  queryVector?: number[] | null   // null = embedding unavailable → BM25 only
 ): Promise<RankedResult[]> {
   // Rebuild Chroma from Postgres if Docker wiped the vector store
   await ensureVectors(repoId)
 
   const [queryVec, bm25] = await Promise.all([
-    queryVector ? Promise.resolve(queryVector) : embedSingle(query),
+    queryVector !== undefined
+      ? Promise.resolve(queryVector)
+      : embedSingle(query).catch((err: any) => {
+          logger.warn({ err: err.message, repoId }, 'Query embedding failed — using BM25 only')
+          return null
+        }),
     bm25Search(query, repoId, 20),
   ])
 
-  let vectorResults = await queryVectors(repoId, queryVec, 20)
+  const vectorResults = queryVec ? await queryVectors(repoId, queryVec, 20) : []
 
   // If still empty after embed (race), try BM25-only
   if (vectorResults.length === 0 && bm25.length === 0) {

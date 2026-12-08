@@ -37,7 +37,12 @@ async function retrieveWithExpansion(
   intent:          QueryIntent
 ): Promise<RankedResult[]> {
   const allQueries = [resolvedQuery, ...expandedQueries]
-  const vectors    = await embedTexts(allQueries, 'query')
+  // If embedding fails (e.g. daily quota exhausted), answer with BM25 only
+  // rather than failing the question.
+  const vectors: Array<number[] | null> = await embedTexts(allQueries, 'query').catch((err: any) => {
+    logger.warn({ err: err.message, repoId }, 'Query embedding failed — answering with BM25 only')
+    return allQueries.map(() => null)
+  })
 
   const allResults = await Promise.all(
     allQueries.map((query, i) =>
