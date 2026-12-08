@@ -34,7 +34,7 @@ services:
       - key: LLM_PROVIDER
         value: groq
       - key: EMBED_PROVIDER
-        value: mistral
+        value: cloudflare
       - key: JWT_SECRET
         generateValue: true
       - key: DATABASE_URL
@@ -45,7 +45,9 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
-      - key: MISTRAL_API_KEY
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
         sync: false
       - key: GEMINI_API_KEY
         sync: false
