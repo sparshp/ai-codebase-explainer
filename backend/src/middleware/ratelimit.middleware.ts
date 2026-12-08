@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express'
-import { redis } from '@config/redis'
+import { redis, isRedisReady } from '@config/redis'
 import { RateLimitError } from '@utils/errors'
 
 export function rateLimitMiddleware(
@@ -11,6 +11,9 @@ export function rateLimitMiddleware(
     const identifier = req.user?.userId || req.ip || 'anonymous'
     const window     = Math.floor(Date.now() / (windowSeconds * 1000))
     const key        = `rl:${identifier}:${window}`
+
+    // No Redis → no rate limiting; let the request through
+    if (!redis || !isRedisReady()) return next()
 
     try {
       const count = await redis.incr(key)

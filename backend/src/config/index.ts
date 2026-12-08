@@ -47,7 +47,8 @@ export const config = {
   nodeEnv,
   isProd,
   databaseUrl:       requireEnv('DATABASE_URL'),
-  redisUrl:          normalizeRedisUrl(requireEnv('REDIS_URL')),
+  // Optional — app runs without Redis (see config/redis.ts)
+  redisUrl:          process.env.REDIS_URL?.trim() ? normalizeRedisUrl(process.env.REDIS_URL) : null,
   chromaUrl:         normalizeChromaUrl(process.env.CHROMA_URL || 'http://localhost:8000'),
   frontendUrl:       process.env.FRONTEND_URL || 'http://localhost:5173',
 

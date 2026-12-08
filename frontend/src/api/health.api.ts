@@ -4,7 +4,7 @@ export interface HealthStatus {
   status:   'ok' | 'degraded'
   services: {
     postgres: 'ok' | 'down'
-    redis:    'ok' | 'down'
+    redis:    'ok' | 'down' | 'disabled'   // disabled = REDIS_URL not set
     chroma:   'ok' | 'down'
   }
   uptime: number

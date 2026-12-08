@@ -51,6 +51,9 @@ export function SystemHealthBar() {
           </span>
           <span className="flex items-center gap-1.5">
             <Dot ok={services.redis === 'ok'} /> Redis
+            {services.redis !== 'ok' && (
+              <span className="text-gray-400">(optional)</span>
+            )}
           </span>
           <span className="flex items-center gap-1.5">
             <Dot ok={services.chroma === 'ok'} /> Chroma

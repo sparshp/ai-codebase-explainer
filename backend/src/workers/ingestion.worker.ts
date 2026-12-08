@@ -1,5 +1,5 @@
 import { Worker, Job } from 'bullmq'
-import { redis } from '@config/redis'
+import { createBullConnection } from '@config/redis'
 import { db, pool } from '@config/database'
 import { repos, ingestionJobs } from '@db/schema'
 import { eq } from 'drizzle-orm'
@@ -27,8 +27,8 @@ async function updateRepoStatus(repoId: string, status: string) {
   )
 }
 
-async function processIngestion(job: Job<IngestionJobData>) {
-  const { repoId, jobId, repoUrl, branch, incremental } = job.data
+async function processIngestion(data: IngestionJobData) {
+  const { repoId, jobId, repoUrl, branch, incremental } = data
 
   logger.info({ repoId, repoUrl, incremental }, 'Starting ingestion')
   await updateJobProgress(jobId, 5, 'processing')
@@ -196,31 +196,44 @@ async function processIngestion(job: Job<IngestionJobData>) {
 }
 
 
-export function startIngestionWorker() {
+/**
+ * Run one ingestion; on failure mark the job/repo failed and rethrow.
+ * Used by the BullMQ worker and by the in-process fallback when Redis is down.
+ */
+export async function runIngestion(data: IngestionJobData): Promise<void> {
+  try {
+    await processIngestion(data)
+  } catch (err: any) {
+    logger.error({ err: err.message, jobId: data.jobId }, 'Ingestion job failed')
+
+    // Use raw SQL for error update too — avoids Drizzle type issues
+    await pool.query(
+      `UPDATE ingestion_jobs SET status='failed', error_message=$1 WHERE id=$2::uuid`,
+      [err.message, data.jobId]
+    ).catch(() => {})   // swallow — don't mask original error
+
+    await pool.query(
+      `UPDATE repos SET status='failed', updated_at=NOW() WHERE id=$1::uuid`,
+      [data.repoId]
+    ).catch(() => {})
+
+    throw err
+  }
+}
+
+/** Returns null when Redis isn't configured (ingestion then runs in-process). */
+export function startIngestionWorker(): Worker<IngestionJobData> | null {
+  const connection = createBullConnection('worker')
+  if (!connection) {
+    logger.warn('REDIS_URL not set — BullMQ worker not started; ingestion runs in-process')
+    return null
+  }
+
   const worker = new Worker<IngestionJobData>(
     'ingestion',
-    async (job) => {
-      try {
-        await processIngestion(job)
-      } catch (err: any) {
-        logger.error({ err: err.message, jobId: job.data.jobId }, 'Ingestion job failed')
-
-        // Use raw SQL for error update too — avoids Drizzle type issues
-        await pool.query(
-          `UPDATE ingestion_jobs SET status='failed', error_message=$1 WHERE id=$2::uuid`,
-          [err.message, job.data.jobId]
-        ).catch(() => {})   // swallow — don't mask original error
-
-        await pool.query(
-          `UPDATE repos SET status='failed', updated_at=NOW() WHERE id=$1::uuid`,
-          [job.data.repoId]
-        ).catch(() => {})
-
-        throw err
-      }
-    },
+    async (job: Job<IngestionJobData>) => runIngestion(job.data),
     {
-      connection:  redis,
+      connection,
       concurrency: 2,
     }
   )
@@ -231,6 +244,7 @@ export function startIngestionWorker() {
   worker.on('failed', (job, err) =>
     logger.error({ jobId: job?.id, err: err.message }, 'Job failed')
   )
+  worker.on('error', () => {})  // connection errors are logged once by config/redis
 
   logger.info('✅ Ingestion worker started')
   return worker
