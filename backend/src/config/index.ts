@@ -66,8 +66,8 @@ export const config = {
   chromaUrl:         normalizeChromaUrl(process.env.CHROMA_URL || 'http://localhost:8000'),
   frontendUrl:       process.env.FRONTEND_URL || 'http://localhost:5173',
 
-  // Embeddings — ollama (local), gemini (cloud, free tier) or huggingface (cloud, paid credits)
-  embedProvider:     oneOf('EMBED_PROVIDER', ['ollama', 'gemini', 'huggingface'] as const, isProd ? 'gemini' : 'ollama'),
+  // Embeddings — ollama (local), cloudflare / gemini (cloud, free tiers), mistral / huggingface (cloud, paid)
+  embedProvider:     oneOf('EMBED_PROVIDER', ['ollama', 'cloudflare', 'gemini', 'mistral', 'huggingface'] as const, isProd ? 'gemini' : 'ollama'),
   ollamaUrl:         process.env.OLLAMA_URL || 'http://localhost:11434',
   ollamaEmbedModel:  process.env.OLLAMA_EMBED_MODEL || 'nomic-embed-text',
   hfApiKey:          process.env.HF_API_KEY || '',
@@ -78,6 +78,15 @@ export const config = {
   geminiEmbedModel:  process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001',
   // Texts per batchEmbedContents call. Small batches stay under the free-tier tokens/minute limit.
   geminiEmbedBatch:  Math.min(100, Math.max(1, parseInt(process.env.GEMINI_EMBED_BATCH || '20'))),
+  cloudflareAccountId: process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || '',
+  cloudflareApiToken:  process.env.CLOUDFLARE_API_TOKEN?.trim() || '',
+  // Workers AI model; bge-m3 is the cheapest per token (≈9M tokens/day on the free 10k Neurons)
+  cloudflareEmbedModel: process.env.CLOUDFLARE_EMBED_MODEL?.trim() || '@cf/baai/bge-m3',
+  mistralApiKey:     process.env.MISTRAL_API_KEY || '',
+  // codestral-embed is trained for code; mistral-embed is the general-purpose model (fixed 1024 dims)
+  mistralEmbedModel: process.env.MISTRAL_EMBED_MODEL || 'codestral-embed',
+  // Max texts per /v1/embeddings call (also capped by a character budget per request)
+  mistralEmbedBatch: Math.min(128, Math.max(1, parseInt(process.env.MISTRAL_EMBED_BATCH || '32'))),
 
   ollamaLlmModel:    process.env.OLLAMA_LLM_MODEL || 'llama3.2',
   jwtSecret:         requireEnv('JWT_SECRET'),
@@ -98,6 +107,9 @@ export const config = {
 // Fail fast if the chosen cloud provider has no key (otherwise every ingest/chat fails later)
 const requiredKeys: Array<[needed: boolean, key: string, present: boolean, setting: string]> = [
   [config.embedProvider === 'gemini',      'GEMINI_API_KEY', !!config.geminiApiKey, 'EMBED_PROVIDER=gemini'],
+  [config.embedProvider === 'cloudflare',  'CLOUDFLARE_ACCOUNT_ID', !!config.cloudflareAccountId, 'EMBED_PROVIDER=cloudflare'],
+  [config.embedProvider === 'cloudflare',  'CLOUDFLARE_API_TOKEN',  !!config.cloudflareApiToken,  'EMBED_PROVIDER=cloudflare'],
+  [config.embedProvider === 'mistral',     'MISTRAL_API_KEY', !!config.mistralApiKey, 'EMBED_PROVIDER=mistral'],
   [config.embedProvider === 'huggingface', 'HF_API_KEY',     !!config.hfApiKey,     'EMBED_PROVIDER=huggingface'],
   [config.llmProvider   === 'groq',        'GROQ_API_KEY',   !!config.groqApiKey,   'LLM_PROVIDER=groq'],
 ]

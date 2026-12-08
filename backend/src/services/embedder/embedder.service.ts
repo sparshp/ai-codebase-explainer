@@ -172,20 +172,29 @@ function isDailyQuota(err: any): boolean {
   return /per\s*day|PerDay/i.test(text)
 }
 
-// After a daily-quota 429, skip calling Gemini until Google says it resets.
-let geminiDailyQuotaResetAt = 0
-let geminiDailyQuotaMessage = ''
+// After a daily-quota error, skip calling the provider until its quota resets.
+let dailyQuotaResetAt = 0
+let dailyQuotaMessage = ''
+
+function pauseForDailyQuota(resetAt: number, message: string) {
+  dailyQuotaResetAt = resetAt
+  dailyQuotaMessage = message
+}
+
+function throwIfPaused() {
+  if (Date.now() < dailyQuotaResetAt) {
+    const mins = Math.ceil((dailyQuotaResetAt - Date.now()) / 60000)
+    throw new Error(`${dailyQuotaMessage} (resets in about ${mins} min)`)
+  }
+}
 
 /** When embedding is paused by the provider's daily quota, the time it resets. */
 export function embeddingPausedUntil(): Date | null {
-  return Date.now() < geminiDailyQuotaResetAt ? new Date(geminiDailyQuotaResetAt) : null
+  return Date.now() < dailyQuotaResetAt ? new Date(dailyQuotaResetAt) : null
 }
 
 async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number[][]> {
-  if (Date.now() < geminiDailyQuotaResetAt) {
-    const mins = Math.ceil((geminiDailyQuotaResetAt - Date.now()) / 60000)
-    throw new Error(`${geminiDailyQuotaMessage} (resets in about ${mins} min)`)
-  }
+  throwIfPaused()
   if (!config.geminiApiKey) {
     throw new Error(
       'GEMINI_API_KEY is required when EMBED_PROVIDER=gemini. ' +
@@ -254,10 +263,11 @@ async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number
           throw new Error(`Gemini model "${model}" not found (404): ${detail}. Set GEMINI_EMBED_MODEL.`)
         }
         if (status === 429 && isDailyQuota(err)) {
-          geminiDailyQuotaResetAt = Date.now() + (geminiRetryDelaySeconds(err) ?? 3600) * 1000
-          geminiDailyQuotaMessage =
+          pauseForDailyQuota(
+            Date.now() + (geminiRetryDelaySeconds(err) ?? 3600) * 1000,
             'Gemini daily embedding quota exhausted. It resets daily; ' +
             'enable billing on the Google AI Studio project to raise it'
+          )
           throw new Error(`Gemini daily embedding quota exhausted: ${detail}. ` +
             'It resets daily; wait or enable billing on the Google AI Studio project.')
         }
@@ -281,6 +291,249 @@ async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number
   return vectors
 }
 
+// ── Cloudflare Workers AI ──────────────────────────────────────────────────
+// Free plan: 10,000 Neurons/day (bge-m3 ≈ 1,100 Neurons per 1M tokens), reset at
+// 00:00 UTC. A request may hold ~60k tokens in total; code is ~3 chars/token.
+const CF_MAX_CHARS = 24000        // per text (bge-m3 reads up to 8k tokens)
+const CF_BATCH_CHARS = 120000     // per request
+const CF_BATCH_SIZE = 100
+const CF_MAX_ATTEMPTS = 6
+
+function cloudflareErrorDetail(err: any): string {
+  const d = err?.response?.data
+  const msg = d?.errors?.map((e: any) => e?.message).filter(Boolean).join('; ') || formatHfError(err)
+  return String(msg).replace(/\s*\([0-9a-f-]{36}\)/g, '')
+}
+
+function nextUtcMidnight(): number {
+  const d = new Date()
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
+}
+
+/** Split texts into requests that respect the count and total-size limits. */
+function sizeBatches(texts: string[], maxCount: number, maxChars: number): string[][] {
+  const batches: string[][] = []
+  let cur: string[] = []
+  let chars = 0
+  for (const t of texts) {
+    if (cur.length && (cur.length >= maxCount || chars + t.length > maxChars)) {
+      batches.push(cur); cur = []; chars = 0
+    }
+    cur.push(t); chars += t.length
+  }
+  if (cur.length) batches.push(cur)
+  return batches
+}
+
+async function embedWithCloudflare(texts: string[]): Promise<number[][]> {
+  throwIfPaused()
+  if (!config.cloudflareAccountId || !config.cloudflareApiToken) {
+    throw new Error(
+      'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required when EMBED_PROVIDER=cloudflare. ' +
+      'Create a token with the "Workers AI" template at https://dash.cloudflare.com/profile/api-tokens'
+    )
+  }
+
+  const model = config.cloudflareEmbedModel
+  const url = `https://api.cloudflare.com/client/v4/accounts/${config.cloudflareAccountId}/ai/run/${model}`
+  const vectors: number[][] = []
+  let done = 0
+
+  for (const batch of sizeBatches(texts.map(t => t.slice(0, CF_MAX_CHARS)), CF_BATCH_SIZE, CF_BATCH_CHARS)) {
+    let attempts = 0
+
+    while (true) {
+      try {
+        const res = await axios.post(url, { text: batch }, {
+          headers: {
+            Authorization:  `Bearer ${config.cloudflareApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          timeout: 120000,
+        })
+
+        const data: number[][] = res.data?.result?.data || []
+        if (data.length !== batch.length) {
+          throw new Error(`Cloudflare returned ${data.length} embeddings for ${batch.length} inputs`)
+        }
+        for (const v of data) vectors.push(l2Normalize(v))
+        done += batch.length
+        break
+      } catch (err: any) {
+        attempts++
+        const status = err?.response?.status
+        const detail = cloudflareErrorDetail(err)
+
+        if (status === 401 || status === 403) {
+          throw new Error(
+            `Cloudflare rejected the API token (${status}): ${detail}. ` +
+            'Check CLOUDFLARE_ACCOUNT_ID and that CLOUDFLARE_API_TOKEN has Workers AI permission.'
+          )
+        }
+        if (/neuron|daily free allocation|free tier/i.test(detail) && (status === 429 || status === 400 || status === 402)) {
+          pauseForDailyQuota(
+            nextUtcMidnight(),
+            'Cloudflare Workers AI daily free allocation (10,000 Neurons) used up. It resets at 00:00 UTC'
+          )
+          throw new Error(`Cloudflare daily free allocation used up: ${detail}. It resets at 00:00 UTC.`)
+        }
+        if (status === 413 || (status === 400 && /token|context window|too (large|long)/i.test(detail))) {
+          if (batch.length > 1) {
+            const half = Math.ceil(batch.length / 2)
+            vectors.push(...await embedWithCloudflare(batch.slice(0, half)))
+            vectors.push(...await embedWithCloudflare(batch.slice(half)))
+            done += batch.length
+            break
+          }
+          throw new Error(`Cloudflare rejected an over-long text (${status}): ${detail}`)
+        }
+        if (status === 400 || status === 404) {
+          throw new Error(`Cloudflare request failed (${status}) for model "${model}": ${detail}. Check CLOUDFLARE_EMBED_MODEL.`)
+        }
+        if (attempts >= CF_MAX_ATTEMPTS) {
+          throw new Error(`Cloudflare embed failed (${status ?? 'network'}): ${detail}`)
+        }
+
+        const waitMs = status === 429 ? 5000 * attempts : 2000 * attempts
+        logger.warn(
+          { attempt: attempts, status, error: detail, waitMs, done, total: texts.length },
+          'Cloudflare embed retry'
+        )
+        await sleep(waitMs)
+      }
+    }
+  }
+
+  return vectors
+}
+
+// ── Mistral ────────────────────────────────────────────────────────────────
+// Pay-as-you-go API (the free plan has no API access); low tiers allow ~1 request/second. Inputs are capped at 8k tokens each
+// and a request at ~16k tokens in total, so batches are also limited by size.
+const MISTRAL_URL = 'https://api.mistral.ai/v1/embeddings'
+const MISTRAL_MAX_CHARS = 12000           // per text  (~3–4k tokens of code)
+const MISTRAL_BATCH_CHARS = 36000         // per request (~10–12k tokens)
+const MISTRAL_MIN_INTERVAL_MS = 1100
+const MISTRAL_MAX_ATTEMPTS = 6
+let mistralLastCallAt = 0
+
+/** Only codestral-embed accepts output_dimension; mistral-embed is always 1024-d. */
+function mistralSupportsDimension(model: string): boolean {
+  return /codestral-embed/i.test(model)
+}
+
+function mistralErrorDetail(err: any): string {
+  const d = err?.response?.data
+  const msg = d?.message || d?.detail?.[0]?.msg || (typeof d?.detail === 'string' ? d.detail : '') || formatHfError(err)
+  return String(msg).replace(/\.\s*$/, '')
+}
+
+function mistralRetryAfterMs(err: any): number | null {
+  const h = err?.response?.headers?.['retry-after']
+  const n = h != null ? parseFloat(h) : NaN
+  return Number.isFinite(n) ? n * 1000 : null
+}
+
+async function embedWithMistral(texts: string[]): Promise<number[][]> {
+  if (!config.mistralApiKey) {
+    throw new Error(
+      'MISTRAL_API_KEY is required when EMBED_PROVIDER=mistral. ' +
+      'Create a key at https://console.mistral.ai/api-keys'
+    )
+  }
+
+  const model = config.mistralEmbedModel
+  const vectors: number[][] = []
+  let done = 0
+
+  for (const raw of sizeBatches(texts.map(t => t.slice(0, MISTRAL_MAX_CHARS)), config.mistralEmbedBatch, MISTRAL_BATCH_CHARS)) {
+    let batch = raw
+    let attempts = 0
+
+    while (true) {
+      const wait = mistralLastCallAt + MISTRAL_MIN_INTERVAL_MS - Date.now()
+      if (wait > 0) await sleep(wait)
+      mistralLastCallAt = Date.now()
+
+      try {
+        const res = await axios.post(
+          MISTRAL_URL,
+          {
+            model,
+            input: batch,
+            ...(mistralSupportsDimension(model) ? { output_dimension: config.embedDim } : {}),
+          },
+          {
+            headers: {
+              Authorization:  `Bearer ${config.mistralApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            timeout: 120000,
+          }
+        )
+
+        const data: Array<{ embedding: number[]; index?: number }> = res.data?.data || []
+        if (data.length !== batch.length) {
+          throw new Error(`Mistral returned ${data.length} embeddings for ${batch.length} inputs`)
+        }
+        const ordered = [...data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+        for (const e of ordered) vectors.push(l2Normalize(e.embedding))
+        done += batch.length
+        break
+      } catch (err: any) {
+        attempts++
+        const status = err?.response?.status
+        const detail = mistralErrorDetail(err)
+
+        if (status === 401 || status === 403) {
+          throw new Error(
+            `Mistral rejected the API key (${status}): ${detail}. ` +
+            'Create a key at https://console.mistral.ai/api-keys and set MISTRAL_API_KEY.'
+          )
+        }
+        if (status === 402) {
+          throw new Error(
+            `Mistral embeddings need an active plan (402): ${detail}. ` +
+            'Enable API pay-as-you-go in console.mistral.ai (Admin → Subscription), or use EMBED_PROVIDER=cloudflare.'
+          )
+        }
+        if (status === 404) {
+          throw new Error(`Mistral model "${model}" not found (404): ${detail}. Set MISTRAL_EMBED_MODEL.`)
+        }
+        if (status === 400 || status === 422) {
+          // Most likely the request is too large in tokens: split it and retry
+          if (batch.length > 1 && /token|too (large|long)|exceed/i.test(detail)) {
+            const half = Math.ceil(batch.length / 2)
+            const first = await embedWithMistral(batch.slice(0, half))
+            const rest  = await embedWithMistral(batch.slice(half))
+            vectors.push(...first, ...rest)
+            done += batch.length
+            break
+          }
+          throw new Error(
+            `Mistral bad request (${status}) for model "${model}": ${detail}. ` +
+            'Check MISTRAL_EMBED_MODEL and EMBED_DIM.'
+          )
+        }
+        if (attempts >= MISTRAL_MAX_ATTEMPTS) {
+          throw new Error(`Mistral embed failed (${status ?? 'network'}): ${detail}`)
+        }
+
+        const waitMs = status === 429
+          ? Math.min(mistralRetryAfterMs(err) ?? 5000 * attempts, 60000)
+          : 2000 * attempts
+        logger.warn(
+          { attempt: attempts, status, error: detail, waitMs, done, total: texts.length },
+          'Mistral embed retry'
+        )
+        await sleep(waitMs)
+      }
+    }
+  }
+
+  return vectors
+}
+
 /**
  * Identifies the embedding space. Stored on each Chroma collection so vectors
  * made by a different provider/model/dimension are detected and rebuilt.
@@ -288,6 +541,9 @@ async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number
 export function embedModelId(): string {
   switch (config.embedProvider) {
     case 'gemini':      return `gemini:${config.geminiEmbedModel}:${config.embedDim}`
+    case 'cloudflare':  return `cloudflare:${config.cloudflareEmbedModel}`
+    case 'mistral':     return `mistral:${config.mistralEmbedModel}:${
+      mistralSupportsDimension(config.mistralEmbedModel) ? config.embedDim : 'native'}`
     case 'huggingface': return `huggingface:${config.hfEmbedModel}`
     default:            return `ollama:${config.ollamaEmbedModel}`
   }
@@ -300,6 +556,12 @@ export async function embedTexts(texts: string[], task: EmbedTask = 'document'):
 
   if (config.embedProvider === 'gemini') {
     return embedWithGemini(safe, task)
+  }
+  if (config.embedProvider === 'cloudflare') {
+    return embedWithCloudflare(safe)
+  }
+  if (config.embedProvider === 'mistral') {
+    return embedWithMistral(safe)
   }
   if (config.embedProvider === 'huggingface') {
     return embedWithHuggingFace(safe)

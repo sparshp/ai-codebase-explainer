@@ -9,7 +9,7 @@
 | Postgres | [Neon](https://neon.tech) |
 | Redis | [Upstash](https://upstash.com) |
 | LLM | [Groq](https://console.groq.com) |
-| Embeddings | [Google Gemini](https://aistudio.google.com/apikey) (free tier) |
+| Embeddings | [Cloudflare Workers AI](https://dash.cloudflare.com) `bge-m3` (free 10k Neurons/day) — or Google Gemini |
 
 > Render free web services sleep after ~15 min idle (cold start ~30–60s).  
 > Chroma disk is ephemeral — app auto-rebuilds vectors from Postgres when needed.  
@@ -43,11 +43,22 @@ Do these in order and keep the values in a notes app:
 1. https://console.groq.com → API Keys → Create  
 2. → `GROQ_API_KEY`
 
-### 4. Google Gemini (embeddings)
+### 4. Embeddings: Cloudflare Workers AI (recommended) or Google Gemini
+
+**Cloudflare** — `EMBED_PROVIDER=cloudflare` (free, no card)
+1. Sign up at https://dash.cloudflare.com → copy your **Account ID** → `CLOUDFLARE_ACCOUNT_ID`  
+2. My Profile → **API Tokens** → Create Token → template **"Workers AI"** → `CLOUDFLARE_API_TOKEN`  
+3. Optional: `CLOUDFLARE_EMBED_MODEL` (default `@cf/baai/bge-m3`, 1024-d)
+
+> Free plan: 10,000 Neurons/day, about 9M tokens with bge-m3, reset at 00:00 UTC. A ~2,000-chunk repo indexes in a few minutes and uses a small part of it. If it runs out, progress is saved and indexing resumes after the reset.
+
+**Mistral** — `EMBED_PROVIDER=mistral` needs **API pay-as-you-go** enabled in console.mistral.ai (the free plan no longer includes API access); otherwise requests fail with `402 You need a subscription`.
+
+**Gemini** — `EMBED_PROVIDER=gemini`
 1. https://aistudio.google.com/apikey → Create API key  
 2. → `GEMINI_API_KEY`
 
-> Free tier has per-minute and daily limits. Ingesting a large repo may pause and retry when it hits the per-minute limit (see API logs: `Gemini embed retry`).  
+> Gemini's free tier has per-minute and daily (1,000 requests) limits. Ingesting a large repo may pause and retry when it hits the per-minute limit (see API logs: `Gemini embed retry`).  
 > Switching embedding provider/model is safe: existing repos' vectors are rebuilt from Postgres automatically on first use (no GitHub re-fetch).
 
 ### 5. GitHub token (optional)
@@ -150,7 +161,7 @@ Dashboard **System** bar should show Postgres / Redis / Chroma.
 
 | Variable | Local | Production |
 |----------|--------|------------|
-| `EMBED_PROVIDER` | `ollama` | `gemini` |
+| `EMBED_PROVIDER` | `ollama` | `cloudflare` (or `gemini`) |
 | `LLM_PROVIDER` | `ollama` | `groq` |
 | `RUN_WORKER` | unset (separate process) | `true` |
 | `VITE_API_BASE_URL` | unset (Vite `/api` proxy) | Render API URL |
@@ -163,7 +174,9 @@ Dashboard **System** bar should show Postgres / Redis / Chroma.
 | Symptom | Fix |
 |---------|-----|
 | CORS blocked | `FRONTEND_URL` exact Vercel URL, no trailing slash; redeploy API |
-| Ingestion stuck | Check API logs for worker; Gemini / GitHub env set |
+| Ingestion stuck | Check API logs for worker; embedding keys (Cloudflare/Gemini) / GitHub env set |
+| `Cloudflare daily free allocation used up` | Progress is saved; it resets at 00:00 UTC, then **Re-index** or ask a question to resume |
+| `Mistral embeddings need an active plan (402)` | Enable API pay-as-you-go in console.mistral.ai, or use `cloudflare` |
 | Slow first hit | Free cold start — normal |
 | Empty answers after chroma sleep/redeploy | App rebuilds vectors from Postgres automatically |
 | `Gemini daily embedding quota exhausted` | Progress is saved. After the quota resets, click **Re-index** (or just ask a question) — only chunks without vectors are embedded |
