@@ -80,8 +80,16 @@ export async function* generateStreamGroq(
     messages,
   })
 
+  let produced = 0
+  let finishReason: string | null = null
   for await (const chunk of stream) {
-    const token = chunk.choices[0]?.delta?.content
-    if (token) yield token
+    const choice = chunk.choices[0]
+    if (choice?.finish_reason) finishReason = choice.finish_reason
+    const token = choice?.delta?.content
+    if (token) { produced += token.length; yield token }
+  }
+  if (finishReason === 'length' || produced === 0) {
+    logger.warn({ intent, model: config.groqLlmModel, finishReason, answerChars: produced },
+      produced === 0 ? 'Groq stream produced no answer text' : 'Groq answer hit max_tokens — may be truncated')
   }
 }

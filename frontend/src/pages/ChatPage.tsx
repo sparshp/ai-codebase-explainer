@@ -24,6 +24,75 @@ function initials(email: string) {
 }
 
 import { AnswerRenderer, CitBadge } from '../components/ChatWindow/AnswerRenderer'
+import { repoApi, type IndexStatus } from '../api/repo.api'
+
+// ── Warnings (degraded search, incomplete index) ──────────────────
+
+const WARN = { bg: '#FFF8E6', border: '#F0D9A0', text: '#7A5300' }
+
+function NoticeBox({ text, compact }: { text: string; compact?: boolean }) {
+  return (
+    <div role="status" style={{
+      display: 'flex', gap: '8px', alignItems: 'flex-start',
+      background: WARN.bg, border: `0.5px solid ${WARN.border}`, color: WARN.text,
+      borderRadius: '8px', padding: compact ? '6px 10px' : '9px 12px',
+      fontSize: compact ? '11.5px' : '12px', lineHeight: 1.5,
+      marginBottom: compact ? '10px' : 0,
+    }}>
+      <span aria-hidden style={{ fontWeight: 600 }}>⚠</span>
+      <span>{text}</span>
+    </div>
+  )
+}
+
+function inAbout(iso: string): string {
+  const mins = Math.max(1, Math.round((new Date(iso).getTime() - Date.now()) / 60000))
+  return mins < 90 ? `in about ${mins} min` : `in about ${Math.round(mins / 60)} h`
+}
+
+/** Explains, in plain words, why search for this repo may be incomplete. */
+function indexStatusMessage(st: IndexStatus | null): string | null {
+  if (!st || st.totalChunks === 0) return null
+  const { embeddedChunks: done, totalChunks: total, pausedUntil, building, lastError } = st
+  const progress = `${done.toLocaleString()} of ${total.toLocaleString()} code chunks`
+
+  if (done >= total) {
+    return pausedUntil
+      ? `Semantic search is paused: the daily embedding quota is used up (resets ${inAbout(pausedUntil)}). Until then, answers use keyword search only and may miss relevant code.`
+      : null
+  }
+  if (pausedUntil) {
+    return `Search index incomplete (${progress}). The daily embedding quota is used up, so indexing resumes ${inAbout(pausedUntil)}. Until then, answers use keyword search for the rest of the code and may miss relevant parts.`
+  }
+  if (building) {
+    return `Search index is being built (${progress}). Answers may miss some code until it finishes.`
+  }
+  if (lastError) {
+    return `Search index incomplete (${progress}). The last indexing attempt stopped with an error; ask a question or use Re-index on the dashboard to resume.`
+  }
+  return `Search index incomplete (${progress}). Indexing resumes automatically when you ask a question.`
+}
+
+function useIndexStatus(repoId: string | undefined, refreshKey: unknown) {
+  const [status, setStatus] = useState<IndexStatus | null>(null)
+  useEffect(() => {
+    if (!repoId) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const load = async () => {
+      try {
+        const st = await repoApi.indexStatus(repoId)
+        if (cancelled) return
+        setStatus(st)
+        // Keep checking while something is still wrong
+        if (indexStatusMessage(st)) timer = setTimeout(load, 30000)
+      } catch { /* status is best-effort */ }
+    }
+    load()
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [repoId, refreshKey])
+  return status
+}
 
 // ── Message bubble ────────────────────────────────────────────────
 
@@ -35,6 +104,7 @@ function MessageRow({
   isHistory,
   isStreaming,
   userInitials,
+  notices,
 }: {
   role:         'user' | 'assistant'
   content:      string
@@ -43,6 +113,7 @@ function MessageRow({
   isHistory?:   boolean
   isStreaming?:  boolean
   userInitials: string
+  notices?:     string[]
 }) {
   const isUser = role === 'user'
 
@@ -96,6 +167,7 @@ function MessageRow({
 
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: isUser ? 'flex-end' : 'flex-start', maxWidth: isUser ? '72%' : '88%' }}>
         <div style={bubbleStyle}>
+          {notices?.map((n, i) => <NoticeBox key={i} text={n} compact />)}
           {isStreaming && !content ? (
             <span style={{ display: 'flex', gap: '5px', alignItems: 'center', height: '18px' }}>
               {[0,1,2].map(i => (
@@ -282,6 +354,10 @@ export function ChatPage() {
     messages, isStreaming, error,
     askQuestion, clearMessages, setConversationId,
   } = useStreamQuery(repoId || '')
+
+  // Re-check after each answer (it may have started/finished indexing)
+  const indexStatus = useIndexStatus(repoId, isStreaming)
+  const indexWarning = indexStatusMessage(indexStatus)
 
   const { conversations, loading: convLoading, reload: reloadConvs } =
     useConversationList(repoId || null)
@@ -525,6 +601,12 @@ export function ChatPage() {
           </button>
         </div>
 
+        {indexWarning && (
+          <div style={{ padding: '10px 24px 0' }}>
+            <NoticeBox text={indexWarning} />
+          </div>
+        )}
+
         {/* Messages */}
         <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px 8px' }}>
           {messages.length === 0 ? (
@@ -556,6 +638,7 @@ export function ChatPage() {
                       isHistory={m.isHistory}
                       isStreaming={m.isStreaming}
                       userInitials={userInitials}
+                      notices={m.notices}
                     />
                   </div>
                 )

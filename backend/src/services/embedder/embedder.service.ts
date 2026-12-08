@@ -176,6 +176,11 @@ function isDailyQuota(err: any): boolean {
 let geminiDailyQuotaResetAt = 0
 let geminiDailyQuotaMessage = ''
 
+/** When embedding is paused by the provider's daily quota, the time it resets. */
+export function embeddingPausedUntil(): Date | null {
+  return Date.now() < geminiDailyQuotaResetAt ? new Date(geminiDailyQuotaResetAt) : null
+}
+
 async function embedWithGemini(texts: string[], task: EmbedTask): Promise<number[][]> {
   if (Date.now() < geminiDailyQuotaResetAt) {
     const mins = Math.ceil((geminiDailyQuotaResetAt - Date.now()) / 60000)

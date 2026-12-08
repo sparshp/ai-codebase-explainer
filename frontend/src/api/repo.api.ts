@@ -1,5 +1,13 @@
 import { apiClient } from './client'
 
+export interface IndexStatus {
+  totalChunks:    number
+  embeddedChunks: number
+  building:       boolean
+  lastError:      string | null
+  pausedUntil:    string | null   // ISO time the embedding daily quota resets
+}
+
 export const repoApi = {
   ingest: (url: string, branch = 'main') =>
     apiClient.post('/repos', { url, branch }).then(r => r.data),
@@ -21,6 +29,9 @@ export const repoApi = {
 
   stats: () =>
     apiClient.get('/repos/stats').then(r => r.data),
+
+  indexStatus: (repoId: string) =>
+    apiClient.get<IndexStatus>(`/repos/${repoId}/index-status`).then(r => r.data),
 
   reindex: (repoId: string) =>
     apiClient.post(`/repos/${repoId}/reindex`).then(r => r.data),

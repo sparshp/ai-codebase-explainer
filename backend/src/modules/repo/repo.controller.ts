@@ -39,6 +39,12 @@ export async function listRepos(req: Request, res: Response, next: NextFunction)
   } catch (err) { next(err) }
 }
 
+export async function getIndexStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    res.json(await repoService.getIndexStatus(String(req.params.repoId), req.user!.userId))
+  } catch (err) { next(err) }
+}
+
 export async function getRepo(req: Request, res: Response, next: NextFunction) {
   try {
     res.json(await repoService.getRepo(req.params.repoId, req.user!.userId))

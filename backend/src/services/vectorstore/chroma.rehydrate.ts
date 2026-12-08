@@ -1,8 +1,9 @@
 import { pool } from '@config/database'
 import { embedTexts, embedModelId } from '@services/embedder/embedder.service'
 import {
-  upsertChunks, collectionModelMismatch, deleteCollection, listVectorIds,
+  upsertChunks, collectionModelMismatch, deleteCollection, listVectorIds, countVectors,
 } from '@services/vectorstore/chroma.client'
+import { embeddingPausedUntil } from '@services/embedder/embedder.service'
 import { Chunk } from '@services/chunker/chunker.service'
 import { logger } from '@utils/logger'
 
@@ -18,6 +19,39 @@ const SLICE = 100   // chunks embedded + saved per step (~1 min on Gemini free t
 const inFlight = new Map<string, Promise<number>>()
 // Repos verified to have a vector for every chunk (in-memory; reset on restart)
 const complete = new Set<string>()
+// Why the last vector build for a repo stopped (cleared when one succeeds)
+const lastBuildError = new Map<string, string>()
+
+export interface VectorStatus {
+  totalChunks:    number
+  embeddedChunks: number
+  building:       boolean
+  lastError:      string | null
+  /** Set while the embedding provider's daily quota is used up */
+  pausedUntil:    string | null
+}
+
+/** How much of a repo is searchable by meaning, and why not all of it. */
+export async function getVectorStatus(repoId: string): Promise<VectorStatus> {
+  const { rows } = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM chunks WHERE repo_id = $1::uuid`,
+    [repoId]
+  )
+  const totalChunks = rows[0]?.n || 0
+  let embeddedChunks = totalChunks
+  if (!complete.has(repoId)) {
+    // Count is approximate (stale vectors from another model are counted until rebuilt)
+    embeddedChunks = await countVectors(repoId).catch(() => 0)
+    if (await collectionModelMismatch(repoId).catch(() => false)) embeddedChunks = 0
+  }
+  return {
+    totalChunks,
+    embeddedChunks: Math.min(embeddedChunks, totalChunks),
+    building:       inFlight.has(repoId),
+    lastError:      lastBuildError.get(repoId) || null,
+    pausedUntil:    embeddingPausedUntil()?.toISOString() || null,
+  }
+}
 
 export function isRebuilding(repoId: string): boolean {
   return inFlight.has(repoId)
@@ -115,6 +149,7 @@ export async function rebuildVectorsFromPostgres(
         await upsertChunks(repoId, slice, vectors)
       } catch (err: any) {
         logger.warn({ repoId, done, total }, 'Vector build stopped — progress saved')
+        lastBuildError.set(repoId, err.message)
         throw new Error(
           `${err.message} (${done}/${total} chunks embedded and saved; ` +
           're-index or ask a question later to resume)'
@@ -126,6 +161,7 @@ export async function rebuildVectorsFromPostgres(
     }
 
     complete.add(repoId)
+    lastBuildError.delete(repoId)
     logger.info({ repoId, count: total }, 'Vector build complete')
     return total
   })().finally(() => {

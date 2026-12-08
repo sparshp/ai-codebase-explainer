@@ -12,7 +12,10 @@ export interface Message {
   latencyMs?:      number
   isStreaming?:    boolean
   isHistory?:      boolean   // true = loaded from DB, not streamed live
+  notices?:        string[]  // warnings about this answer (e.g. degraded search)
 }
+
+const EMPTY_ANSWER = 'No answer was generated for this question. Please try again, or rephrase it.'
 
 export function useStreamQuery(repoId: string) {
   const [messages,    setMessages]    = useState<Message[]>([])
@@ -100,13 +103,28 @@ export function useStreamQuery(repoId: string) {
               : m
           ))
         },
-        onDone: () => {
-          setIsStreaming(false)
+        onNotice: (msg) => {
           setMessages(prev => prev.map(m =>
-            m.id === assistantId ? { ...m, isStreaming: false } : m
+            m.id === assistantId ? { ...m, notices: [...(m.notices || []), msg] } : m
           ))
         },
-        onError: (msg) => { setError(msg); setIsStreaming(false) },
+        onDone: () => {
+          setIsStreaming(false)
+          // Never leave a blank bubble if the stream ended without any text
+          setMessages(prev => prev.map(m =>
+            m.id === assistantId
+              ? { ...m, isStreaming: false, content: m.content.trim() ? m.content : EMPTY_ANSWER }
+              : m
+          ))
+        },
+        onError: (msg) => {
+          setError(msg)
+          setIsStreaming(false)
+          // Drop the empty placeholder (the error is shown instead); keep partial text
+          setMessages(prev => prev
+            .filter(m => !(m.id === assistantId && !m.content.trim()))
+            .map(m => m.id === assistantId ? { ...m, isStreaming: false } : m))
+        },
       },
       intent
     )
